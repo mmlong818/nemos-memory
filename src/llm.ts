@@ -5,8 +5,8 @@
 
 import type { LLMConfig, LLMProvider } from "./types.js";
 
-const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6";
-const DEFAULT_OPENAI_MODEL = "gpt-4o";
+const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5";
+const DEFAULT_OPENAI_MODEL = "gpt-6-luna";
 const DEFAULT_ZHIPU_MODEL = "glm-5.1";
 const ZHIPU_ENDPOINT = "https://open.bigmodel.cn/api/paas/v4/chat/completions";
 const MAX_TOKENS = 4000;
@@ -45,9 +45,10 @@ export class AnthropicProvider implements LLMProvider {
         throw makeHttpError("Anthropic", resp.status, body);
       }
       const data = (await resp.json()) as {
-        content?: Array<{ text?: string }>;
+        content?: Array<{ type?: string; text?: string }>;
       };
-      return data.content?.[0]?.text || "";
+      const textBlock = data.content?.find((b) => b.type === "text" && typeof b.text === "string");
+      return textBlock?.text || data.content?.[0]?.text || "";
     });
   }
 }
