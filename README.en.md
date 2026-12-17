@@ -130,7 +130,9 @@ for (const item of packet.items) {
 await nemos.close();
 ```
 
-Anthropic, OpenAI, Zhipu, and custom LLM providers are supported. Embeddings are optional; structured, full-text, and temporal retrieval remain available without them. Full-text search segments Chinese and Japanese text with Node's built-in `Intl.Segmenter` (no extra dependency), so "验收" matches "交付验收标准"; existing databases rebuild their FTS index once on first open.
+If you omit `llm.model`, the defaults are `claude-fable-5-2` for Anthropic, `gpt-6.3-astra` for OpenAI, and `glm-5.4` for Zhipu. Check pricing and data retention requirements before upgrading. Anthropic [requires 30-day data retention for Fable 5.2](https://platform.claude.com/docs/en/models/fable-5-2/overview). To pin a different model, set `llm.model`. You can also use a custom provider.
+
+Embeddings are optional. Structured, full-text, and temporal retrieval remain available without them. Full-text search segments Chinese and Japanese text with Node's built-in `Intl.Segmenter` (no extra dependency), so "验收" matches "交付验收标准". Existing databases rebuild their FTS index once on first open.
 
 ## Main APIs
 

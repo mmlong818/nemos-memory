@@ -5,9 +5,9 @@
 
 import type { LLMConfig, LLMProvider } from "./types.js";
 
-const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5";
-const DEFAULT_OPENAI_MODEL = "gpt-6-luna";
-const DEFAULT_ZHIPU_MODEL = "glm-5.1";
+const DEFAULT_ANTHROPIC_MODEL = "claude-fable-5-2";
+const DEFAULT_OPENAI_MODEL = "gpt-6.3-astra";
+const DEFAULT_ZHIPU_MODEL = "glm-5.4";
 const ZHIPU_ENDPOINT = "https://open.bigmodel.cn/api/paas/v4/chat/completions";
 const MAX_TOKENS = 4000;
 const MAX_RETRIES = 3;
@@ -36,6 +36,8 @@ export class AnthropicProvider implements LLMProvider {
         body: JSON.stringify({
           model: this.model,
           max_tokens: MAX_TOKENS,
+          // Fable 的思考和正文共用 4000 token 额度，给记忆抽取留出正文空间。
+          ...(this.model === DEFAULT_ANTHROPIC_MODEL ? { output_config: { effort: "low" } } : {}),
           system,
           messages: [{ role: "user", content: user }],
         }),
@@ -47,8 +49,10 @@ export class AnthropicProvider implements LLMProvider {
       const data = (await resp.json()) as {
         content?: Array<{ type?: string; text?: string }>;
       };
-      const textBlock = data.content?.find((b) => b.type === "text" && typeof b.text === "string");
-      return textBlock?.text || data.content?.[0]?.text || "";
+      return (data.content ?? [])
+        .filter((block) => block.type === "text" || block.type === undefined)
+        .map((block) => block.text ?? "")
+        .join("");
     });
   }
 }

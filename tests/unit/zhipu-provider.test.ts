@@ -25,7 +25,7 @@ function mockFetch(reply: string): { restore: () => void; captured: () => Captur
   return { restore: () => { globalThis.fetch = orig; }, captured: () => cap };
 }
 
-test("ZhipuProvider：打智谱端点 + Bearer + 默认 glm-5.1 + JSON mode", async () => {
+test("ZhipuProvider：打智谱端点 + Bearer + 默认 glm-5.4 + JSON mode", async () => {
   const m = mockFetch('{"ok":true}');
   try {
     const p = new ZhipuProvider("test-key");
@@ -34,7 +34,7 @@ test("ZhipuProvider：打智谱端点 + Bearer + 默认 glm-5.1 + JSON mode", as
     const req = m.captured()!;
     assert.match(req.url, /open\.bigmodel\.cn\/api\/paas\/v4\/chat\/completions/);
     assert.equal(req.headers.Authorization, "Bearer test-key");
-    assert.equal(req.body.model, "glm-5.1", "默认模型 glm-5.1");
+    assert.equal(req.body.model, "glm-5.4");
     assert.equal(req.body.response_format?.type, "json_object");
     assert.equal(req.body.messages[0].role, "system");
     assert.equal(req.body.messages[1].role, "user");
