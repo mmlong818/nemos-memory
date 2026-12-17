@@ -252,3 +252,117 @@ test("迁移到 v0.8 之后，旧库里的记忆不会因为新过滤而消失",
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("同步 ingest 透传 visibility 到 archival 与派生记忆，并支持 sharedWith", async () => {
+  const nemos = new Nemos({
+    storage: { type: "memory" },
+    llm: makeMockLLMConfig(),
+    features: { autoLinking: false },
+    worker: { manualWorker: true },
+  });
+  try {
+    const user = nemos.forUser("boss");
+    const result = await user.ingest("云飞强调必须先守住现金流与核心留存率。", {
+      visibility: {
+        owner: normalizeScopeRef("agent", "ai-yunfei"),
+        sharedWith: [normalizeScopeRef("team", "board")],
+      },
+    });
+
+    assert.deepEqual(result.archival.visibility, {
+      owner: { kind: "agent", id: "ai-yunfei" },
+      sharedWith: [{ kind: "team", id: "board" }],
+    });
+    assert.ok(result.derived.length >= 1, "同步 ingest 应产出派生记忆");
+    for (const d of result.derived) {
+      assert.deepEqual(d.visibility, result.archival.visibility);
+    }
+
+    // 另一角色未加入 board 团队时不可见（含 evidence / recent 等全部通道）。
+    const denied = await user.recall("最近云飞强调的现金流和留存率是什么", {
+      viewer: { userId: "boss", agentId: "ai-other" },
+      includeEvidence: true,
+    });
+    assert.equal(denied.items.length, 0, JSON.stringify(denied.items.map((i) => i.memory.content)));
+
+    // 归属角色本人可见。
+    const ownerRecall = await user.recall("现金流 留存率", {
+      viewer: { userId: "boss", agentId: "ai-yunfei" },
+    });
+    assert.ok(ownerRecall.items.some((i) => i.memory.content.includes("现金流")));
+
+    // 被显式共享的团队成员同样可见。
+    const teamRecall = await user.recall("现金流 留存率", {
+      viewer: { userId: "boss", agentId: "ai-cfo", teamIds: ["board"] },
+    });
+    assert.ok(teamRecall.items.some((i) => i.memory.content.includes("现金流")));
+  } finally {
+    await nemos.close();
+  }
+});
+
+test("后台 ingest (background: true) 在 SQLite 落盘后将 visibility 继承给异步派生记忆", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nemos-ingest-bg-vis-"));
+  const dbPath = join(dir, "m.db");
+  const nemos = new Nemos({
+    storage: { type: "sqlite", path: dbPath },
+    llm: makeMockLLMConfig(),
+    features: { autoLinking: false },
+    worker: { manualWorker: true },
+  });
+  try {
+    const user = nemos.forUser("boss");
+    const handle = await user.ingest("金伟华认为重资产扩张会拖垮公司节奏。", {
+      background: true,
+      scenario: "voice-transcript",
+      visibility: { owner: normalizeScopeRef("agent", "ai-jinweihua") },
+    });
+    assert.deepEqual(handle.archival.visibility, {
+      owner: { kind: "agent", id: "ai-jinweihua" },
+    });
+
+    await nemos.runWorkerTick();
+    const status = await user.getIngestStatus(handle.id);
+    assert.equal(status?.status, "completed");
+    assert.ok((status?.derivedCount ?? 0) >= 1);
+
+    const outsider = await user.recall("重资产扩张 拖垮节奏", {
+      viewer: { userId: "boss", agentId: "ai-yunfei" },
+      includeEvidence: true,
+    });
+    assert.equal(
+      outsider.items.some((i) => i.memory.content.includes("重资产扩张")),
+      false,
+      JSON.stringify(outsider.items.map((i) => i.memory.content)),
+    );
+
+    const insider = await user.recall("重资产扩张 拖垮节奏", {
+      viewer: { userId: "boss", agentId: "ai-jinweihua" },
+    });
+    assert.ok(insider.items.some((i) => i.memory.content.includes("重资产扩张")));
+  } finally {
+    await nemos.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ingest 传入非法 visibility（缺失非 global 归属 id）时立即拒绝", async () => {
+  const nemos = new Nemos({
+    storage: { type: "memory" },
+    llm: makeMockLLMConfig(),
+    features: { autoLinking: false },
+    worker: { manualWorker: true },
+  });
+  try {
+    const user = nemos.forUser("boss");
+    await assert.rejects(
+      () =>
+        user.ingest("测试非法可见性", {
+          visibility: { owner: { kind: "agent", id: "   " } },
+        }),
+      /必须指明归属 id/,
+    );
+  } finally {
+    await nemos.close();
+  }
+});

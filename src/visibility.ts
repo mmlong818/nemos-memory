@@ -47,6 +47,24 @@ export function normalizeScopeRef(kind: unknown, id?: unknown): MemoryScopeRef {
   return { kind, id: owner };
 }
 
+/** 规范化完整的可见性声明（owner 与 sharedWith），避免无效或重复的共享目标落库。 */
+export function normalizeVisibility(visibility: MemoryVisibility): MemoryVisibility {
+  const owner = normalizeScopeRef(visibility.owner?.kind, visibility.owner?.id);
+  if (!visibility.sharedWith || visibility.sharedWith.length === 0) {
+    return { owner };
+  }
+  const seen = new Set<string>([scopeRefKey(owner)]);
+  const sharedWith: MemoryScopeRef[] = [];
+  for (const ref of visibility.sharedWith) {
+    const normalized = normalizeScopeRef(ref?.kind, ref?.id);
+    const key = scopeRefKey(normalized);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    sharedWith.push(normalized);
+  }
+  return sharedWith.length > 0 ? { owner, sharedWith } : { owner };
+}
+
 /** 稳定的字符串键，用于去重和 SQL 匹配。 */
 export function scopeRefKey(ref: MemoryScopeRef): string {
   return ref.kind === "global" ? "global" : `${ref.kind}:${ref.id}`;

@@ -474,6 +474,7 @@ export class NemosWorker {
     if (archival) {
       derived = derived.map((memory) => ({
         ...memory,
+        visibility: memory.visibility ?? archival.visibility,
         source: {
           ...memory.source,
           speaker_id: archival.source.speaker_id,

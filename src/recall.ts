@@ -3,6 +3,7 @@ import { getPredicate, inferPersonalBestActivity, makeClaimKey } from "./claims.
 import type { Storage } from "./storage.js";
 import { RECALL_ALGORITHM_VERSION } from "./types.js";
 import { hasDurableSalience } from "./salience.js";
+import { canView } from "./visibility.js";
 import type {
   EmbeddingProvider,
   Layer,
@@ -140,7 +141,10 @@ export class RecallService {
     };
     const scope = plan.scopes.length === 0 ? undefined : plan.scopes.length === 1 ? plan.scopes[0] : plan.scopes;
     const claimChannel = await this.runChannel("claim", () => this.claimCandidates(plan));
-    if (contradictsQueriedRole(plan, claimChannel.memories)) {
+    const visibleClaims = recallOptions.viewer
+      ? claimChannel.memories.filter((memory) => canView(memory.visibility, recallOptions.viewer!))
+      : claimChannel.memories;
+    if (contradictsQueriedRole(plan, visibleClaims)) {
       return this.emptyPacket(plan, started, "no_reliable_memory");
     }
     const channelTasks: Array<Promise<ChannelResult>> = [
@@ -732,6 +736,7 @@ function isExplicitSensitiveQuery(query: string): boolean {
 function admissionFailure(memory: Memory, plan: QueryPlan, options: RecallOptions): string | null {
   if (!plan.layers.includes(memory.layer)) return "layer_not_requested";
   if (plan.scopes.length > 0 && !plan.scopes.includes(memory.scope)) return "scope_not_visible";
+  if (options.viewer && !canView(memory.visibility, options.viewer)) return "visibility_not_allowed";
   if (options.sensitiveOnly && !memory.sensitive) return "not_sensitive";
   if (!plan.include_sensitive && memory.sensitive) return "sensitive_not_allowed";
   if (!options.includeCold && memory.cold) return "cold";
@@ -780,6 +785,7 @@ if (plan.intent === "current_fact" && memory.subject_resolution === "ambiguous")
 function evidenceAdmissionFailure(memory: Memory, plan: QueryPlan, options: RecallOptions): string | null {
   if (memory.layer !== "archival" || !memory.source.authoritative) return "not_direct_evidence";
   if (plan.scopes.length > 0 && !plan.scopes.includes(memory.scope)) return "scope_not_visible";
+  if (options.viewer && !canView(memory.visibility, options.viewer)) return "visibility_not_allowed";
   if (options.sensitiveOnly && !memory.sensitive) return "not_sensitive";
   if (!plan.include_sensitive && memory.sensitive) return "sensitive_not_allowed";
   if (plan.intent === "current_fact" && evidenceUtteranceMode(memory) !== "literal") {

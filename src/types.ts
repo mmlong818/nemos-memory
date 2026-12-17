@@ -474,6 +474,13 @@ export interface IngestOptions {
    * 默认 false（沿用 v0.2 同步行为）。
    */
   background?: boolean;
+
+  // v0.8 新增 ---------------------------------------------------------------
+  /**
+   * 可见性归属层与显式共享目标：写入 archival 并由同步/后台派生记忆继承。
+   * 不传则按「该用户私有」处理。
+   */
+  visibility?: MemoryVisibility;
 }
 
 export interface IngestResult {
