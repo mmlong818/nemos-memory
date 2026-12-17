@@ -22,6 +22,7 @@ import { newId, nowIso } from "./utils/id.js";
 import { capAnchors, applyInvalidations, selectSemanticCandidates, DEFAULT_ANCHOR_CAP } from "./invalidation.js";
 import { prefilterCandidates } from "./prefilter.js";
 import { cosineSimLocal } from "./utils/vector.js";
+import { groupByMemoryPartition } from "./visibility.js";
 
 export interface ReflectConfig {
   enabled: boolean;
@@ -241,40 +242,22 @@ export async function runReflect(
   const allAnchor = config.includePersonalSemantic
     ? storage.listPersonalSemantic(input.tenantId, input.userId)
     : [];
-  const episodicText = episodic.map((e) => e.content).join("\n");
-  // 候选检索：v2 'semantic'（embedding cosine，捕捉用词不同的属性替换矛盾）优先；
-  // 无 embedding 或显式 'lexical' 时回退 v1 字符 bigram Jaccard 粗筛。再过 capAnchors 兜大集合上限。
-  // allAnchor 为空时 anchor 也为空，行为不变。
-  let anchor: Memory[];
-  if (useSemantic) {
-    const semantic = await selectSemanticCandidates(
-      embedding,
-      episodic.map((e) => e.content),
-      allAnchor,
-      input.invalidationTopN ?? DEFAULT_ANCHOR_CAP,
-      input.invalidationMinCosine ?? 0.3,
-    );
-    anchor = capAnchors(semantic, episodicText);
-  } else {
-    const relevant = prefilterCandidates(episodicText, allAnchor).map((a) => {
-      const { score, ...m } = a;
-      void score;
-      return m as Memory;
-    });
-    anchor = capAnchors(relevant, episodicText);
-  }
-
-  // v0.6：矛盾失效——anchor（全是 personal_semantic）id 集合 + 新记录 id → 被推翻的旧 id。
-  const anchorById = new Map(anchor.map((a) => [a.id, a]));
+  const anchorsByPartition = groupByMemoryPartition(allAnchor, input.userId);
+  const anchorById = new Map<string, Memory>();
   const invalidatesMap = new Map<string, string[]>();
   const built: Memory[] = [];
-  const epIdSet = new Set(episodic.map((e) => e.id));
 
-  // 通道一（episodic → psem 整合 + 强否定/属性替换矛盾）：仅在本轮有新 episodic 时跑。
-  // episodic 为空时不喂空内容给 LLM（无意义且浪费）；此时仅靠下方 psem↔psem 核对。
-  if (episodic.length > 0) {
+  // 在构造提示词之前隔离输入。每组只能引用本组的事件和参考事实，最后统一提交。
+  for (const [key, episodes] of groupByMemoryPartition(episodic, input.userId)) {
+    const { scope, visibility, sensitive } = episodes[0]!;
+    const anchor = await selectAnchors(
+      episodes, anchorsByPartition.get(key) ?? [], useSemantic ? embedding : null, input,
+    );
+    const anchorIds = new Set(anchor.map((a) => a.id));
+    for (const item of anchor) anchorById.set(item.id, item);
+    const epIdSet = new Set(episodes.map((e) => e.id));
     const reflectPrompt = useSemantic ? REFLECT_SYSTEM_PROMPT_V2 : REFLECT_SYSTEM_PROMPT;
-    const userMessage = buildReflectUserMessage(episodic, anchor, input.defaultScope);
+    const userMessage = buildReflectUserMessage(episodes, anchor, scope);
     let raw: string;
     try {
       raw = await llm.chat(reflectPrompt, userMessage);
@@ -286,12 +269,14 @@ export async function runReflect(
 
     const parsed = parseReflectJson(raw);
     for (const d of parsed.derived ?? []) {
-      const memory = buildReflectDerived(d, input.defaultScope, epIdSet, log);
+      const memory = buildReflectDerived(d, scope, epIdSet, log);
       if (!memory) continue;
+      memory.visibility = visibility;
+      if (sensitive) memory.sensitive = true;
       built.push(memory);
       if (input.invalidationEnabled && Array.isArray(d.invalidates) && d.invalidates.length > 0) {
         // 守门：被失效 id 必须来自 anchor（即现有 personal_semantic），杜绝 LLM 编造
-        const valid = d.invalidates.filter((id) => anchorById.has(id));
+        const valid = d.invalidates.filter((id) => anchorIds.has(id));
         if (valid.length > 0) invalidatesMap.set(memory.id, valid);
       }
     }
@@ -329,7 +314,7 @@ export async function runReflect(
   log("info", "[nemos reflect] consolidated", {
     user: input.userId,
     episodic_in: episodic.length,
-    anchor: anchor.length,
+    anchor: anchorById.size,
     derived_out: persisted.length,
     invalidated,
   });
@@ -369,6 +354,30 @@ export async function runReflect(
   };
 }
 
+async function selectAnchors(
+  episodic: Memory[],
+  allAnchor: Memory[],
+  embedding: EmbeddingProvider | null,
+  input: ReflectInput,
+): Promise<Memory[]> {
+  if (!allAnchor.length) return [];
+  const episodicText = episodic.map((e) => e.content).join("\n");
+  // 候选检索：v2 'semantic'（embedding cosine，捕捉用词不同的属性替换矛盾）优先；
+  // 无 embedding 或显式 'lexical' 时回退 v1 字符 bigram Jaccard 粗筛。再过 capAnchors 兜大集合上限。
+  if (embedding) {
+    const semantic = await selectSemanticCandidates(
+      embedding,
+      episodic.map((e) => e.content),
+      allAnchor,
+      input.invalidationTopN ?? DEFAULT_ANCHOR_CAP,
+      input.invalidationMinCosine ?? 0.3,
+    );
+    return capAnchors(semantic, episodicText);
+  }
+  const relevant = prefilterCandidates(episodicText, allAnchor).map(({ score: _score, ...m }) => m);
+  return capAnchors(relevant, episodicText);
+}
+
 interface RawReconcile {
   replacements?: Array<{ stale_id?: string; current_id?: string }>;
 }
@@ -402,8 +411,22 @@ export async function reconcilePersonalSemantic(
   const allPsem = storage
     .listPersonalSemantic(input.tenantId, input.userId)
     .filter((m) => (m.belief_state ?? "active") === "active");
-  if (allPsem.length < 2) return 0;
+  let invalidated = 0;
+  for (const group of groupByMemoryPartition(allPsem, input.userId).values()) {
+    if (group.length < 2) continue;
+    invalidated += await reconcilePartition(storage, llm, embedding, log, input, group);
+  }
+  return invalidated;
+}
 
+async function reconcilePartition(
+  storage: Storage,
+  llm: LLMProvider,
+  embedding: EmbeddingProvider,
+  log: (level: LogLevel, msg: string, meta?: Record<string, unknown>) => void,
+  input: ReflectInput,
+  allPsem: Memory[],
+): Promise<number> {
   const minCosine = input.invalidationMinCosine ?? 0.3;
   const topN = input.invalidationTopN ?? DEFAULT_ANCHOR_CAP;
 
@@ -427,7 +450,7 @@ export async function reconcilePersonalSemantic(
   // 2) LLM 判替代对。
   const candById = new Map(candidates.map((m) => [m.id, m]));
   const userMessage =
-    `default_scope: ${input.defaultScope}\n` +
+    `default_scope: ${allPsem[0]!.scope}\n` +
     `personal_semantic 候选（${candidates.length} 条，需核对是否存在单值属性的旧值被取代）:\n` +
     JSON.stringify(
       candidates.map((m) => ({ id: m.id, content: m.content, created_at: m.created_at })),

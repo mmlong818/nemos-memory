@@ -67,7 +67,7 @@ import {
   estimateSurprise,
 } from "./utils/arousal.js";
 import { newId, newPrefixedId, nowIso } from "./utils/id.js";
-import { normalizeScopeRef } from "./visibility.js";
+import { normalizeScopeRef, normalizeVisibility } from "./visibility.js";
 
 export class UserMemory {
   constructor(
@@ -99,13 +99,12 @@ export class UserMemory {
    *
    * options.skipAnalysis = true → 只存 archival，不跑 LLM。
    */
-  // 更具体的重载必须排在前面：TypeScript 取第一个匹配的重载，
-  // 若 IngestResult 版本在前，background: true 也会被解析成 IngestResult。
   async ingest(
     content: string,
     options: IngestOptions & { background: true },
   ): Promise<IngestHandle>;
-  async ingest(content: string, options?: IngestOptions): Promise<IngestResult>;
+  async ingest(content: string, options?: IngestOptions & { background?: false }): Promise<IngestResult>;
+  async ingest(content: string, options?: IngestOptions): Promise<IngestResult | IngestHandle>;
   async ingest(
     content: string,
     options: IngestOptions = {},
@@ -114,8 +113,10 @@ export class UserMemory {
     const trimmed = (content || "").trim();
     if (!trimmed) throw new Error("[nemos] ingest content is empty");
 
+    const visibility = options.visibility ? normalizeVisibility(options.visibility) : undefined;
     const profile = resolveScenario(options.scenario);
     const archival = this.buildArchivalOnly(trimmed, scope, options.originAgent, options.identity);
+    if (visibility) archival.visibility = visibility;
     if (options.contentDate) archival.event_at = options.contentDate;
     if (profile?.privacy?.sensitive) archival.sensitive = true;
     if (profile?.name && profile.name !== "default") archival.scenario = profile.name;
@@ -125,7 +126,7 @@ export class UserMemory {
 
     if (options.skipAnalysis === true) {
       this.lifecycle.markSkipped(archival.id);
-      return { archival, derived: [] };
+      if (!options.background) return { archival, derived: [] };
     }
 
     const perspectives = this.resolvePerspectives();
@@ -135,8 +136,9 @@ export class UserMemory {
         userId: this.userId,
         archival,
         scope,
-        content: trimmed,
-        scenario: options.scenario,
+        skipAnalysis: options.skipAnalysis,
+        content: options.skipAnalysis ? "" : trimmed,
+        scenario: options.skipAnalysis ? undefined : options.scenario,
         originAgent: options.originAgent,
         contentDate: options.contentDate,
         perspectives,
@@ -189,7 +191,10 @@ export class UserMemory {
         generation: 1,
         event_at: memory.event_at ?? options.contentDate,
       })),
-    ].map((memory) => inheritSourceIdentity(memory, archival.source));
+    ].map((memory) => ({
+      ...inheritSourceIdentity(memory, archival.source),
+      visibility: archival.visibility,
+    }));
     this.lifecycle.recordExtraction(archival.id, extracted);
     let persisted: Memory[];
     let hasConflict: boolean;
@@ -313,12 +318,13 @@ export class UserMemory {
       consent_status: input.ownership?.consent_status ?? "implicit",
     };
 
+    const visibility = input.visibility ? normalizeVisibility(input.visibility) : undefined;
     const memory: Memory = {
       id: newId(input.layer),
       layer: input.layer,
       type: input.type ?? "user",
       scope,
-      visibility: input.visibility,
+      visibility,
       content,
       source,
       arousal,
@@ -427,6 +433,42 @@ export class UserMemory {
     });
     await this.updateStoryline(storylineId, { touch: true });
     return memory;
+  }
+
+  /**
+   * 把一段原始文本归档并抽取进指定故事线（支持同步与 background: true 后台模式）。
+   * archival 与派生记忆均默认归属该故事线，同时刷新线的活跃时间。
+   */
+  async ingestToStoryline(
+    storylineId: string,
+    content: string,
+    options: IngestOptions & { background: true },
+  ): Promise<IngestHandle>;
+  async ingestToStoryline(
+    storylineId: string,
+    content: string,
+    options?: IngestOptions & { background?: false },
+  ): Promise<IngestResult>;
+  async ingestToStoryline(
+    storylineId: string,
+    content: string,
+    options?: IngestOptions,
+  ): Promise<IngestResult | IngestHandle>;
+  async ingestToStoryline(
+    storylineId: string,
+    content: string,
+    options: IngestOptions = {},
+  ): Promise<IngestResult | IngestHandle> {
+    const storyline = await this.getStoryline(storylineId);
+    if (!storyline) throw new Error(`[nemos] 故事线不存在：${storylineId}`);
+    const merged: IngestOptions = {
+      ...options,
+      scope: options.scope ?? storyline.scope,
+      visibility: options.visibility ?? { owner: normalizeScopeRef("storyline", storylineId) },
+    };
+    const result = await this.ingest(content, merged);
+    await this.updateStoryline(storylineId, { touch: true });
+    return result;
   }
 
   /**

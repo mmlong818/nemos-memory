@@ -87,14 +87,29 @@ await user.correct(fact.id, {
 
 ```typescript
 const handle = await user.ingest(largeText, {
-  mode: "background",
+  background: true,
   scenario: "doc-research",
 });
 
 const status = await user.getIngestStatus(handle.id);
 ```
 
-原始 archival 会先同步写入；抽取、规范化、关联和提交共享同一套持久化生命周期。
+`background: true` 会先同步归档原文，再返回任务句柄。若同时指定 `skipAnalysis: true`，句柄立即显示 `completed`，派生数为 0，后台不会再抽取。同步调用跳过分析时仍返回 `{ archival, derived: [] }`。这两种行为同样适用于 `ingestToStoryline()`。
+
+## 多角色和故事线
+
+```typescript
+const story = await user.startStoryline({ title: "上市计划", scope: "project:ipo" });
+await user.ingestToStoryline(story.id, "本周讨论了并购计划。");
+const result = await user.recall("并购计划", {
+  scope: story.scope,
+  viewer: { userId: "user-001", storylineId: story.id },
+});
+```
+
+多角色应用应从可信的会话身份构造 `viewer`，在 `recall()`、`search()` 和 `getRelevantContext()` 中传入。省略 `viewer` 时保留用户级全量可见性，适用于受信任的管理端。
+
+事实去重、冲突处理和反思整合按主题、归属、共享目标集合及敏感标记分组。更正和失效记录继承原记忆的访问限制。显式共享不会合并不同归属的记录。反思会为不同组分别调用模型。
 
 ## 场景
 

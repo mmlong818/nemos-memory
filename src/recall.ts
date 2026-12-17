@@ -3,6 +3,7 @@ import { getPredicate, inferPersonalBestActivity, makeClaimKey } from "./claims.
 import type { Storage } from "./storage.js";
 import { RECALL_ALGORITHM_VERSION } from "./types.js";
 import { hasDurableSalience } from "./salience.js";
+import { canView } from "./visibility.js";
 import type {
   EmbeddingProvider,
   Layer,
@@ -139,7 +140,7 @@ export class RecallService {
       viewer: recallOptions.viewer,
     };
     const scope = plan.scopes.length === 0 ? undefined : plan.scopes.length === 1 ? plan.scopes[0] : plan.scopes;
-    const claimChannel = await this.runChannel("claim", () => this.claimCandidates(plan));
+    const claimChannel = await this.runChannel("claim", () => this.claimCandidates(plan, recallOptions));
     if (contradictsQueriedRole(plan, claimChannel.memories)) {
       return this.emptyPacket(plan, started, "no_reliable_memory");
     }
@@ -280,7 +281,7 @@ export class RecallService {
     return trace;
   }
 
-  private claimCandidates(plan: QueryPlan): Memory[] {
+  private claimCandidates(plan: QueryPlan, options: RecallOptions): Memory[] {
     const memories: Memory[] = [];
     const scopes = plan.scopes.length > 0
       ? plan.scopes
@@ -294,8 +295,10 @@ export class RecallService {
           scope,
           claimKey,
         )) {
-          const memory = this.options.storage.findById(this.options.tenantId, this.options.userId, entry.memory_id);
-          if (memory) memories.push(memory);
+          if (!plan.include_historical && entry.status !== "active") continue;
+          const memory = this.options.storage.get(this.options.tenantId, this.options.userId, entry.layer, entry.memory_id);
+          // 在截断候选前过滤，避免别的角色占满本次查询的名额。
+          if (memory && (!options.viewer || canView(memory.visibility, options.viewer))) memories.push(memory);
         }
       }
     }
@@ -732,6 +735,7 @@ function isExplicitSensitiveQuery(query: string): boolean {
 function admissionFailure(memory: Memory, plan: QueryPlan, options: RecallOptions): string | null {
   if (!plan.layers.includes(memory.layer)) return "layer_not_requested";
   if (plan.scopes.length > 0 && !plan.scopes.includes(memory.scope)) return "scope_not_visible";
+  if (options.viewer && !canView(memory.visibility, options.viewer)) return "visibility_not_allowed";
   if (options.sensitiveOnly && !memory.sensitive) return "not_sensitive";
   if (!plan.include_sensitive && memory.sensitive) return "sensitive_not_allowed";
   if (!options.includeCold && memory.cold) return "cold";
@@ -780,6 +784,7 @@ if (plan.intent === "current_fact" && memory.subject_resolution === "ambiguous")
 function evidenceAdmissionFailure(memory: Memory, plan: QueryPlan, options: RecallOptions): string | null {
   if (memory.layer !== "archival" || !memory.source.authoritative) return "not_direct_evidence";
   if (plan.scopes.length > 0 && !plan.scopes.includes(memory.scope)) return "scope_not_visible";
+  if (options.viewer && !canView(memory.visibility, options.viewer)) return "visibility_not_allowed";
   if (options.sensitiveOnly && !memory.sensitive) return "not_sensitive";
   if (!plan.include_sensitive && memory.sensitive) return "sensitive_not_allowed";
   if (plan.intent === "current_fact" && evidenceUtteranceMode(memory) !== "literal") {

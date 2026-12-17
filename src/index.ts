@@ -17,6 +17,16 @@ export { SqliteStorage, InMemoryStorage } from "./storage.js";
 export { Nemos } from "./nemos.js";
 export { UserMemory } from "./user-memory.js";
 
+// v0.8：五层可见性辅助函数
+export {
+  canView,
+  defaultVisibility,
+  isMemoryScopeKind,
+  normalizeScopeRef,
+  normalizeVisibility,
+  scopeRefKey,
+} from "./visibility.js";
+
 // 共用 helper（被 worker / 其他高级用户使用）
 export { persistDerivedList } from "./persist-derived.js";
 

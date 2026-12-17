@@ -130,7 +130,9 @@ for (const item of packet.items) {
 await nemos.close();
 ```
 
-LLM 支持 Anthropic、OpenAI、智谱和自定义 Provider。Embedding 可选；未配置时仍可使用结构化、全文和时间检索。全文检索对中日文做了分词（Node 内置 `Intl.Segmenter`，无额外依赖），搜「验收」能命中「交付验收标准」；旧库首次打开时会自动重建一次 FTS 索引。
+省略 `llm.model` 时，Anthropic、OpenAI 和智谱分别使用 `claude-fable-5-2`、`gpt-6.3-astra` 和 `glm-5.4`。升级前请核对费用和数据保留要求。Anthropic 的 [Fable 5.2 要求保留请求数据 30 天](https://platform.claude.com/docs/en/models/fable-5-2/overview)。可用 `llm.model` 固定其他型号，也可使用自定义 Provider。
+
+Embedding 可选。未配置时仍可使用结构化、全文和时间检索。全文检索对中日文做了分词（Node 内置 `Intl.Segmenter`，无额外依赖），搜「验收」能命中「交付验收标准」。旧库首次打开时会自动重建一次 FTS 索引。
 
 ## 主要接口
 
