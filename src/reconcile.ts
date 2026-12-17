@@ -11,6 +11,7 @@ import type {
   ProvenanceEdge,
 } from "./types.js";
 import { nowIso } from "./utils/id.js";
+import { memoryPartitionKey } from "./visibility.js";
 
 export interface ReconcileOptions {
   correctionOf?: string;
@@ -57,7 +58,13 @@ export function reconcileAndCommit(
     }
 
     const predicate = getPredicate(memory.predicate);
-    const entries = storage.listClaimEntries(tenantId, userId, memory.scope, memory.claim_key);
+    // claim_key 用于查询，保留既有格式。确认、取代和争议只在相同可见性内发生。
+    const partition = memoryPartitionKey(memory, userId);
+    const entries = storage.listClaimEntries(tenantId, userId, memory.scope, memory.claim_key)
+      .filter((entry) => {
+        const prior = storage.get(tenantId, userId, entry.layer, entry.memory_id);
+        return prior && memoryPartitionKey(prior, userId) === partition;
+      });
     const equivalent = entries.find((entry) => entry.canonical_object_hash === memory.canonical_object_hash);
     const disputed = entries.filter((entry) => entry.status === "disputed");
     const active = entries.filter((entry) => entry.status === "active" || entry.status === "disputed");
@@ -88,8 +95,8 @@ export function reconcileAndCommit(
       }
     }
 
-    const legacy = findLegacyCandidates(storage, tenantId, userId, memory);
-    if (active.length === 0 && legacy.length > 0) {
+    const legacy = active.length === 0 ? findLegacyCandidates(storage, tenantId, userId, memory) : [];
+    if (legacy.length > 0) {
       insert();
       addClaimEntry(storage, tenantId, userId, event, memory, "active");
       addProvenance(storage, tenantId, userId, memory, sourceEventId);
@@ -181,6 +188,9 @@ export function propagateCorrection(
   at: string,
 ): string[] {
   const stale: string[] = [];
+  const target = storage.findById(tenantId, userId, correctedMemoryId);
+  if (!target) return stale;
+  const partition = memoryPartitionKey(target, userId);
   const queue = [correctedMemoryId];
   const visited = new Set<string>();
   while (queue.length > 0) {
@@ -190,11 +200,12 @@ export function propagateCorrection(
     for (const edgeItem of storage.listProvenanceFrom(tenantId, userId, sourceId)) {
       if (edgeItem.derived_id === correctionMemoryId) continue;
       const dependent = storage.findById(tenantId, userId, edgeItem.derived_id);
-      if (!dependent || dependent.layer === "archival") continue;
+      if (!dependent || dependent.layer === "archival" || memoryPartitionKey(dependent, userId) !== partition) continue;
       const hasIndependentSource = storage.listProvenanceTo(tenantId, userId, dependent.id).some((incoming) => {
         if (incoming.source_id === sourceId || visited.has(incoming.source_id)) return false;
         const source = storage.findById(tenantId, userId, incoming.source_id);
-        return source !== null && (!source.belief_state || source.belief_state === "active");
+        return source !== null && memoryPartitionKey(source, userId) === partition
+          && (!source.belief_state || source.belief_state === "active");
       });
       if (hasIndependentSource) continue;
       storage.updateMemoryBeliefState(tenantId, userId, dependent.layer, dependent.id, "stale", {
@@ -217,8 +228,10 @@ function findLegacyCandidates(
 ): Array<{ memory: Memory; canonicalHash: string | null }> {
   if (!incoming.predicate || !incoming.subject_id) return [];
   const out: Array<{ memory: Memory; canonicalHash: string | null }> = [];
+  const partition = memoryPartitionKey(incoming, userId);
   for (const memory of storage.listPersonalSemantic(tenantId, userId)) {
     if (memory.id === incoming.id || memory.claim_key || (memory.belief_state && memory.belief_state !== "active")) continue;
+    if (memoryPartitionKey(memory, userId) !== partition) continue;
     const normalized = normalizeAssertion(memory, userId);
     if (!normalized?.predicate || normalized.subject_id !== incoming.subject_id) continue;
     if (normalized.predicate.id !== incoming.predicate || !normalized.claim_key) continue;

@@ -99,13 +99,12 @@ export class UserMemory {
    *
    * options.skipAnalysis = true → 只存 archival，不跑 LLM。
    */
-  // 更具体的重载必须排在前面：TypeScript 取第一个匹配的重载，
-  // 若 IngestResult 版本在前，background: true 也会被解析成 IngestResult。
   async ingest(
     content: string,
     options: IngestOptions & { background: true },
   ): Promise<IngestHandle>;
-  async ingest(content: string, options?: IngestOptions): Promise<IngestResult>;
+  async ingest(content: string, options?: IngestOptions & { background?: false }): Promise<IngestResult>;
+  async ingest(content: string, options?: IngestOptions): Promise<IngestResult | IngestHandle>;
   async ingest(
     content: string,
     options: IngestOptions = {},
@@ -127,7 +126,7 @@ export class UserMemory {
 
     if (options.skipAnalysis === true) {
       this.lifecycle.markSkipped(archival.id);
-      return { archival, derived: [] };
+      if (!options.background) return { archival, derived: [] };
     }
 
     const perspectives = this.resolvePerspectives();
@@ -137,8 +136,9 @@ export class UserMemory {
         userId: this.userId,
         archival,
         scope,
-        content: trimmed,
-        scenario: options.scenario,
+        skipAnalysis: options.skipAnalysis,
+        content: options.skipAnalysis ? "" : trimmed,
+        scenario: options.skipAnalysis ? undefined : options.scenario,
         originAgent: options.originAgent,
         contentDate: options.contentDate,
         perspectives,
@@ -193,7 +193,7 @@ export class UserMemory {
       })),
     ].map((memory) => ({
       ...inheritSourceIdentity(memory, archival.source),
-      visibility: memory.visibility ?? archival.visibility,
+      visibility: archival.visibility,
     }));
     this.lifecycle.recordExtraction(archival.id, extracted);
     let persisted: Memory[];
@@ -447,8 +447,13 @@ export class UserMemory {
   async ingestToStoryline(
     storylineId: string,
     content: string,
-    options?: IngestOptions,
+    options?: IngestOptions & { background?: false },
   ): Promise<IngestResult>;
+  async ingestToStoryline(
+    storylineId: string,
+    content: string,
+    options?: IngestOptions,
+  ): Promise<IngestResult | IngestHandle>;
   async ingestToStoryline(
     storylineId: string,
     content: string,
@@ -461,9 +466,7 @@ export class UserMemory {
       scope: options.scope ?? storyline.scope,
       visibility: options.visibility ?? { owner: normalizeScopeRef("storyline", storylineId) },
     };
-    const result = merged.background === true
-      ? await this.ingest(content, merged as IngestOptions & { background: true })
-      : await this.ingest(content, merged);
+    const result = await this.ingest(content, merged);
     await this.updateStoryline(storylineId, { touch: true });
     return result;
   }

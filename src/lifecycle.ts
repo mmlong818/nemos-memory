@@ -16,6 +16,7 @@ import {
   type Memory,
 } from "./types.js";
 import { nowIso } from "./utils/id.js";
+import { memoryPartitionKey, visibilityKey } from "./visibility.js";
 
 interface LifecycleOptions {
   autoLinking: boolean;
@@ -226,9 +227,10 @@ export class LifecycleOrchestrator {
   private linkPersonalSemanticConflicts(tenantId: string, userId: string, persisted: Memory[]): boolean {
     let found = false;
     for (const memory of persisted.filter((item) => item.layer === "personal_semantic" && !item.claim_key)) {
+      const partition = memoryPartitionKey(memory, userId);
       const similar = this.storage.searchFts(
-        tenantId, userId, memory.content, ["personal_semantic"], undefined, 5, {},
-      ).filter((item) => item.id !== memory.id);
+        tenantId, userId, memory.content, ["personal_semantic"], memory.scope, 5, {},
+      ).filter((item) => item.id !== memory.id && memoryPartitionKey(item, userId) === partition);
       if (similar.length === 0) continue;
       found = true;
       this.storage.updateRelated(tenantId, userId, memory.layer, memory.id,
@@ -265,13 +267,16 @@ export class LifecycleOrchestrator {
   private linkOneByEntities(tenantId: string, userId: string, memory: Memory): void {
     if (!memory.entities?.length) return;
     const matches = new Map<string, Memory>();
+    const visibility = visibilityKey(memory, userId);
     for (const entity of memory.entities) {
       const found = this.storage.findByEntity(tenantId, userId, entity, {
         topK: 10,
         excludeId: memory.id,
         scope: this.options.crossScopeLink ? undefined : memory.scope,
       });
-      for (const item of found) matches.set(item.id, item);
+      for (const item of found) {
+        if (visibilityKey(item, userId) === visibility) matches.set(item.id, item);
+      }
     }
     const top = [...matches.values()].slice(0, 5);
     if (top.length === 0) return;

@@ -3,6 +3,8 @@
 // 与 Memory.scope 正交：scope 说的是「这条记忆属于哪个主题域」（project:xxx / task:xxx），
 // 这里说的是「谁能看见它」。默认隔离——一条记忆只对归属层可见，跨层必须显式共享。
 
+import type { Memory } from "./types.js";
+
 /** 五层可见性，范围由窄到宽。 */
 export const MEMORY_SCOPE_KINDS = ["agent", "user", "storyline", "team", "global"] as const;
 
@@ -73,6 +75,31 @@ export function scopeRefKey(ref: MemoryScopeRef): string {
 /** 老数据和未声明归属的写入都落到「该用户私有」，这是最接近既有语义的安全默认。 */
 export function defaultVisibility(userId: string): MemoryVisibility {
   return { owner: normalizeScopeRef("user", userId) };
+}
+
+/** 同一个 viewer 可以读到多组记忆，但只有归属与共享集合相同的记忆能合并。 */
+export function visibilityKey(memory: Memory, userId: string): string {
+  const { owner, sharedWith } = memory.visibility ?? defaultVisibility(userId);
+  const ownerKey = scopeRefKey(owner);
+  const shared = new Set(sharedWith?.map(scopeRefKey));
+  shared.delete(ownerKey);
+  return JSON.stringify([ownerKey, [...shared].sort(), memory.sensitive === true]);
+}
+
+/** 在同一租户和用户内，事实对账和反思整合须同时满足主题与可见性边界。 */
+export function memoryPartitionKey(memory: Memory, userId: string): string {
+  return JSON.stringify([memory.scope, visibilityKey(memory, userId)]);
+}
+
+export function groupByMemoryPartition(memories: Memory[], userId: string): Map<string, Memory[]> {
+  const groups = new Map<string, Memory[]>();
+  for (const memory of memories) {
+    const key = memoryPartitionKey(memory, userId);
+    const group = groups.get(key);
+    if (group) group.push(memory);
+    else groups.set(key, [memory]);
+  }
+  return groups;
 }
 
 /** 读取方在这次上下文里持有的全部身份。 */

@@ -46,6 +46,7 @@ export interface EnqueueInput {
   tenantId: string;
   userId: string;
   archival: Memory;
+  skipAnalysis?: boolean;
   scope: string;
   content: string;
   scenario: string | ScenarioProfile | undefined;
@@ -271,7 +272,7 @@ export class NemosWorker {
       origin_agent: input.originAgent ?? null,
       content_date: input.contentDate ?? null,
       perspectives_json: input.perspectives ? JSON.stringify(input.perspectives) : null,
-      status: "queued",
+      status: input.skipAnalysis ? "completed" : "queued",
       attempts: 0,
       last_error: null,
       created_at: now,
@@ -280,7 +281,7 @@ export class NemosWorker {
     return {
       id: saved.id,
       archival: input.archival,
-      status: "queued",
+      status: saved.status,
       created_at: saved.created_at,
     };
   }
@@ -450,6 +451,8 @@ export class NemosWorker {
    * 返回写入的 derived 条数。
    */
   private async runJob(row: IngestQueueRow): Promise<number> {
+    const archival = this.deps.storage.get(row.tenant_id, row.user_id, "archival", row.archival_id);
+    if (!archival) throw new Error(`[nemos] missing archival for ingest: ${row.archival_id}`);
     const cached = this.deps.lifecycle.loadExtraction(row.archival_id);
     let derived: Memory[];
     if (cached) {
@@ -470,20 +473,18 @@ export class NemosWorker {
       });
       derived = result.derived.map((memory) => ({ ...memory, archival_ref: row.archival_id, generation: 1 }));
     }
-    const archival = this.deps.storage.findById(row.tenant_id, row.user_id, row.archival_id);
-    if (archival) {
-      derived = derived.map((memory) => ({
-        ...memory,
-        visibility: memory.visibility ?? archival.visibility,
-        source: {
-          ...memory.source,
-          speaker_id: archival.source.speaker_id,
-          subject_id: archival.source.subject_id,
-          conversation_id: archival.source.conversation_id,
-          source_message_id: archival.source.source_message_id,
-        },
-      }));
-    }
+    // 任务重试也以不可变原文的归属为准，不能在找不到原文时回落到用户级可见性。
+    derived = derived.map((memory) => ({
+      ...memory,
+      visibility: archival.visibility,
+      source: {
+        ...memory.source,
+        speaker_id: archival.source.speaker_id,
+        subject_id: archival.source.subject_id,
+        conversation_id: archival.source.conversation_id,
+        source_message_id: archival.source.source_message_id,
+      },
+    }));
     this.deps.lifecycle.recordExtraction(row.archival_id, derived);
     const result = await this.deps.lifecycle.processDerived(row.tenant_id, row.user_id, row.archival_id, derived);
     this.deps.lifecycle.markScheduled(row.archival_id, { background: true });

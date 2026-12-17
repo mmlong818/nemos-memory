@@ -489,8 +489,8 @@ export class InMemoryStorage implements Storage {
     const full: IngestQueueRow = {
       ...row,
       updated_at: row.created_at,
-      completed_at: null,
-      derived_count: null,
+      completed_at: row.status === "completed" ? row.created_at : null,
+      derived_count: row.status === "completed" ? 0 : null,
       next_attempt_at: row.created_at,
     };
     this.queue.set(row.id, full);

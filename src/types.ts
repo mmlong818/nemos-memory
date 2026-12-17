@@ -471,6 +471,7 @@ export interface IngestOptions {
   // v0.3 新增 ---------------------------------------------------------------
   /**
    * 后台模式：archival 立即同步写入；derived/entity/linking 入队由 worker 异步跑。
+   * 同时设置 skipAnalysis 时，直接返回可查询的 completed 句柄，派生数为 0。
    * 默认 false（沿用 v0.2 同步行为）。
    */
   background?: boolean;
