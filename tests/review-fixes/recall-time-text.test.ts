@@ -17,7 +17,7 @@ function createNemos(): Nemos {
 test("natural today and yesterday use the explicit UTC offset's civil day", () => {
   assert.equal(
     planRecallQuery("今天发生了什么").algorithm_version,
-    "0.7.5-alpha.18+review-fix.1.unreleased",
+    "0.7.5-alpha.20",
   );
   assert.deepEqual(planRecallQuery("今天发生了什么", { now: "2026-07-20T00:30:00+08:00" }).time_range, {
     from: "2026-07-19T16:00:00.000Z",

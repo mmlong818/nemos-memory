@@ -15,6 +15,7 @@ import { GLOBAL_DOMAIN_ID } from "./types.js";
 import type { Storage } from "./storage.js";
 import { cosineSimLocal } from "./utils/vector.js";
 import { newPrefixedId, nowIso } from "./utils/id.js";
+import { canView } from "./visibility.js";
 
 type Logger = (level: LogLevel, msg: string, meta?: Record<string, unknown>) => void;
 
@@ -55,7 +56,9 @@ export async function runDomainEvolution(
   storage.ensureGlobalDomain(tenantId, userId);
 
   // 取未归属任何非 GLOBAL 领域的最近记忆
-  const recent = storage.listRecentEpisodic(tenantId, userId, 100);
+  // 领域标签和前瞻记录归整个用户使用，不能从更窄的可见范围提取内容。
+  const recent = storage.listRecentEpisodic(tenantId, userId, 100)
+    .filter((m) => !m.sensitive && canView(m.visibility, { userId }));
   const unassigned: Memory[] = [];
   for (const m of recent) {
     const doms = storage.getMemoryDomainsFor(tenantId, userId, [m.id]);
@@ -536,11 +539,12 @@ export async function runProspectiveVerification(
   const tenantId = input.tenantId;
   const userId = input.userId;
   const all = storage.listProspective(tenantId, userId);
+  const visible = recentEpisodic.filter((m) => !m.sensitive && canView(m.visibility, { userId }));
   let verified = 0;
   for (const p of all) {
     const pendingIdx = p.prediction_log.findIndex((x) => !x.resolved);
     if (pendingIdx < 0) continue;
-    const match = await matchRealityToCue(llm, log, p.cue, p.projection, recentEpisodic);
+    const match = await matchRealityToCue(llm, log, p.cue, p.projection, visible);
     if (!match || !match.occurred) continue;
 
     const surprise = clamp01(match.surprise);

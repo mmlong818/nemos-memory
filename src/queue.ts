@@ -48,6 +48,7 @@ export interface EnqueueInput {
   tenantId: string;
   userId: string;
   archival: Memory;
+  skipAnalysis?: boolean;
   scope: string;
   content: string;
   scenario: string | ScenarioProfile | undefined;
@@ -315,7 +316,7 @@ export class NemosWorker {
       origin_agent: input.originAgent ?? null,
       content_date: input.contentDate ?? null,
       perspectives_json: input.perspectives ? JSON.stringify(input.perspectives) : null,
-      status: "queued",
+      status: input.skipAnalysis ? "completed" : "queued",
       attempts: 0,
       last_error: null,
       created_at: now,
@@ -324,7 +325,7 @@ export class NemosWorker {
     return {
       id: saved.id,
       archival: input.archival,
-      status: "queued",
+      status: saved.status,
       created_at: saved.created_at,
     };
   }
@@ -499,6 +500,8 @@ export class NemosWorker {
    * 返回写入的 derived 条数。
    */
   private async runJob(row: IngestQueueRow): Promise<number> {
+    const archival = this.deps.storage.get(row.tenant_id, row.user_id, "archival", row.archival_id);
+    if (!archival) throw new Error(`[nemos] missing archival for ingest: ${row.archival_id}`);
     const cached = this.deps.lifecycle.loadExtraction(row.archival_id);
     const scenarioRaw = row.scenario_json
       ? (JSON.parse(row.scenario_json) as string | ScenarioProfile)
@@ -519,14 +522,14 @@ export class NemosWorker {
       });
       analyzedDerived = result.derived;
     }
-    const archival = this.deps.storage.findById(row.tenant_id, row.user_id, row.archival_id);
     const derived = enrichIngestionDerived({
       content: row.content,
       analyzedDerived,
       scope: row.scope,
       originAgent: row.origin_agent ?? undefined,
       archivalId: row.archival_id,
-      archivalSource: archival?.source,
+      archivalSource: archival.source,
+      visibility: archival.visibility,
       contentDate: row.content_date ?? undefined,
       profile,
     });

@@ -471,9 +471,17 @@ export interface IngestOptions {
   // v0.3 新增 ---------------------------------------------------------------
   /**
    * 后台模式：archival 立即同步写入；derived/entity/linking 入队由 worker 异步跑。
+   * 同时设置 skipAnalysis 时，直接返回可查询的 completed 句柄，派生数为 0。
    * 默认 false（沿用 v0.2 同步行为）。
    */
   background?: boolean;
+
+  // v0.8 新增 ---------------------------------------------------------------
+  /**
+   * 可见性归属层与显式共享目标：写入 archival 并由同步/后台派生记忆继承。
+   * 不传则按「该用户私有」处理。
+   */
+  visibility?: MemoryVisibility;
 }
 
 export interface IngestResult {
@@ -1094,7 +1102,7 @@ export interface NemosConfig {
 }
 
 export const LIFECYCLE_ALGORITHM_VERSION = "0.7.1-alpha.1";
-export const RECALL_ALGORITHM_VERSION = "0.7.5-alpha.18+review-fix.1.unreleased";
+export const RECALL_ALGORITHM_VERSION = "0.7.5-alpha.20";
 
 export type LifecycleStage = "append" | "extract" | "persist" | "link" | "schedule" | "complete";
 export type LifecycleStageStatus = "running" | "completed" | "skipped" | "failed";

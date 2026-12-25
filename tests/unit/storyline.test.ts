@@ -171,5 +171,57 @@ test("往不存在的线写入直接报错，而不是静默丢掉归属", async
     () => user.writeToStoryline("story_不存在", note("孤儿记忆")),
     /故事线不存在/,
   );
+  await assert.rejects(
+    () => user.ingestToStoryline("story_不存在", "孤儿对话片段"),
+    /故事线不存在/,
+  );
   await nemos.close();
+});
+
+test("ingestToStoryline 支持同步与后台归档并保持线内隔离与续聊可见", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nemos-story-ingest-"));
+  const dbPath = join(dir, "m.db");
+  const nemos = createNemos(dbPath);
+  try {
+    const user = nemos.forUser("boss");
+    const story = await user.startStoryline({
+      title: "公司上市路径讨论",
+      scope: "project:ipo",
+      participants: ["anchor-cos", "cfo-redteam"],
+    });
+    const beforeTouch = story.last_event_at;
+    await tick();
+
+    const handle = await user.ingestToStoryline(
+      story.id,
+      "我们计划优先评估并购方案，再视窗口期决定港股或美股。",
+      { background: true, scenario: "voice-transcript" },
+    );
+    assert.deepEqual(handle.archival.visibility, {
+      owner: { kind: "storyline", id: story.id },
+    });
+
+    await nemos.runWorkerTick();
+    const status = await user.getIngestStatus(handle.id);
+    assert.equal(status?.status, "completed");
+
+    const updatedStory = await user.getStoryline(story.id);
+    assert.ok(updatedStory && updatedStory.last_event_at > beforeTouch);
+
+    // 另一条线或未携带 storylineId 的读取方不可见。
+    const outsider = await user.recall("并购方案 港股 美股", {
+      scope: "project:ipo",
+      viewer: { userId: "boss", agentId: "cfo-redteam" },
+      includeEvidence: true,
+    });
+    assert.equal(outsider.items.some((i) => i.memory.content.includes("并购方案")), false);
+
+    // 续聊本线可直接拿到抽取的记忆。
+    const resumed = await user.resumeStoryline(story.id);
+    assert.ok(resumed);
+    assert.ok(resumed.recent.some((m) => m.content.includes("并购方案")));
+  } finally {
+    await nemos.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -61,8 +61,17 @@ test("sync and background ingestion derive the same controlled assertion on both
     });
     try {
       const contentDate = "2026-07-10T09:00:00+08:00";
-      const sync = await nemos.forUser("sync-user").ingest("我最喜欢的颜色是绿色。", { contentDate });
-      const handle = await nemos.forUser("background-user").ingest("我最喜欢的颜色是绿色。", { background: true, contentDate });
+      const visibility = {
+        owner: { kind: "agent" as const, id: "review-writer" },
+        sharedWith: [{ kind: "team" as const, id: "review-team" }],
+      };
+      const scenario = { name: "review-sensitive", privacy: { sensitive: true } };
+      const sync = await nemos.forUser("sync-user").ingest("我最喜欢的颜色是绿色。", {
+        contentDate, visibility, scenario,
+      });
+      const handle = await nemos.forUser("background-user").ingest("我最喜欢的颜色是绿色。", {
+        background: true, contentDate, visibility, scenario,
+      });
       await nemos.runWorkerTick();
       const background = await nemos.forUser("background-user").listByLayer("personal_semantic");
 
@@ -74,6 +83,10 @@ test("sync and background ingestion derive the same controlled assertion on both
       assert.equal(backgroundColor.event_at, contentDate);
       assert.equal(backgroundColor.valid_at, syncColor.valid_at);
       assert.equal(backgroundColor.source.origin, "deterministic-controlled-claim");
+      assert.deepEqual(syncColor.visibility, sync.archival.visibility);
+      assert.deepEqual(backgroundColor.visibility, handle.archival.visibility);
+      assert.equal(syncColor.sensitive, true);
+      assert.equal(backgroundColor.sensitive, true);
       assert.equal((await nemos.forUser("background-user").getIngestStatus(handle.id))?.status, "completed");
     } finally {
       await nemos.close();
@@ -142,7 +155,11 @@ test("background retry reuses the fully enriched extraction cache on both backen
     try {
       const contentDate = "2026-07-10T09:00:00+08:00";
       const user = nemos.forUser("retry-user");
-      const handle = await user.ingest("我最喜欢的颜色是绿色。", { background: true, contentDate });
+      const visibility = { owner: { kind: "agent" as const, id: "retry-writer" } };
+      const scenario = { name: "retry-sensitive", privacy: { sensitive: true } };
+      const handle = await user.ingest("我最喜欢的颜色是绿色。", {
+        background: true, contentDate, visibility, scenario,
+      });
 
       await nemos.runWorkerTick();
       assert.equal((await user.getIngestStatus(handle.id))?.status, "queued");
@@ -157,6 +174,8 @@ test("background retry reuses the fully enriched extraction cache on both backen
       const color = colors.find((memory) => memory.predicate === "preference.color");
       assert.ok(color, `${backend.name}: cached extraction must include controlled assertion enrichment`);
       assert.equal(color.event_at, contentDate);
+      assert.deepEqual(color.visibility, handle.archival.visibility);
+      assert.equal(color.sensitive, true);
     } finally {
       await nemos.close();
     }
@@ -186,7 +205,11 @@ test("legacy cached extraction is enriched once without rerunning the LLM on bot
     try {
       const contentDate = "2026-07-10T09:00:00+08:00";
       const user = nemos.forUser("legacy-cache-user");
-      const handle = await user.ingest("我最喜欢的颜色是绿色。", { background: true, contentDate });
+      const visibility = { owner: { kind: "agent" as const, id: "legacy-cache-writer" } };
+      const scenario = { name: "legacy-cache-sensitive", privacy: { sensitive: true } };
+      const handle = await user.ingest("我最喜欢的颜色是绿色。", {
+        background: true, contentDate, visibility, scenario,
+      });
       const now = new Date().toISOString();
       const legacy: Memory = {
         id: "sem_legacy_cached",
@@ -204,6 +227,7 @@ test("legacy cached extraction is enriched once without rerunning the LLM on bot
         stability: 1,
         schema_version: "0.7.5",
         generation: 1,
+        visibility: { owner: { kind: "global" } },
       };
       storage.upsertLifecycleStage({
         event_id: handle.archival.id,
@@ -226,6 +250,10 @@ test("legacy cached extraction is enriched once without rerunning the LLM on bot
       const firstIds = firstCache.map((memory) => memory.id);
       assert.ok(firstCache.some((memory) => memory.id === legacy.id && memory.event_at === contentDate));
       assert.equal(firstCache.filter((memory) => memory.predicate === "preference.color").length, 1);
+      assert.ok(firstCache.every((memory) =>
+        JSON.stringify(memory.visibility) === JSON.stringify(handle.archival.visibility)));
+      assert.notDeepEqual(legacy.visibility, handle.archival.visibility);
+      assert.equal(firstCache.find((memory) => memory.predicate === "preference.color")?.sensitive, true);
 
       storage.updateQueueStatus(handle.id, { next_attempt_at: "2000-01-01T00:00:00.000Z" });
       await nemos.runWorkerTick();

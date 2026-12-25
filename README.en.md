@@ -8,7 +8,7 @@ Nemos Memory is built for AI assistants, agents, companion applications, and per
 
 It ships as an embedded TypeScript SDK backed by local SQLite. Applications can integrate it without deploying a separate vector database or memory server.
 
-> Current source version: `0.7.5-alpha.18`. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. The package has not been published to the npm registry; install it from source as described below.
+> Current source version: `0.7.5-alpha.20`. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. The package has not been published to the npm registry; install it from source as described below.
 
 ## Why Nemos Memory
 
@@ -56,7 +56,7 @@ A new fact value does not erase the old record. Nemos Memory retains history and
 
 ## Formal evaluation
 
-`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current `0.7.5-alpha.18` source and `Unreleased` fixes have not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
+`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current `0.7.5-alpha.20` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
 
 | Product | Overall accuracy | Six-task macro average | Abstention accuracy | End-to-end P50 |
 |---|---:|---:|---:|---:|
@@ -92,7 +92,7 @@ npm install
 npm run build
 ```
 
-This builds the current `main` source by default so that `Unreleased` fixes are included. Run `git checkout <matching-tag>` before installing dependencies only when reproducing an existing release snapshot.
+This builds the current `main` source by default. Run `git checkout <matching-tag>` before installing dependencies only when reproducing an existing release snapshot.
 
 The current `package.json` is `private: true`, so do not run `npm install @nemos/sdk`. After completing the build above, install the package from the local repository root into another TypeScript project. Replace the placeholder with the absolute path to the `nemos-memory` repository containing `package.json`, keeping the quotes:
 
@@ -134,7 +134,9 @@ for (const item of packet.items) {
 await nemos.close();
 ```
 
-Anthropic, OpenAI, Zhipu, and custom LLM providers are supported. Embeddings are optional; structured, full-text, and temporal retrieval remain available without them.
+If you omit `llm.model`, the defaults are `claude-fable-5-2` for Anthropic, `gpt-6.3-astra` for OpenAI, and `glm-5.4` for Zhipu. Check pricing and data retention requirements before upgrading. Anthropic [requires 30-day data retention for Fable 5.2](https://platform.claude.com/docs/en/models/fable-5-2/overview). To pin a different model, set `llm.model`. You can also use a custom provider.
+
+Embeddings are optional. Structured, full-text, and temporal retrieval remain available without them. Full-text search segments Chinese and Japanese text with Node's built-in `Intl.Segmenter` (no extra dependency), so "验收" matches "交付验收标准". Existing databases rebuild their FTS index once on first open.
 
 ## Multi-user integration and data boundaries
 

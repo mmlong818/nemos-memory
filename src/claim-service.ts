@@ -12,6 +12,7 @@ import {
 } from "./types.js";
 import { detectArousalSignals, estimateArousal, estimateSurprise } from "./utils/arousal.js";
 import { newId, nowIso } from "./utils/id.js";
+import { groupByMemoryPartition, memoryPartitionKey } from "./visibility.js";
 
 interface ClaimServiceOptions {
   storage: Storage;
@@ -37,6 +38,8 @@ export class ClaimService {
     const content = input.content.trim();
     if (!content) throw new Error("[nemos] correction content is empty");
     const archival = this.options.buildArchival(content, target.scope);
+    archival.visibility = target.visibility;
+    archival.sensitive = target.sensitive;
     archival.source.origin = "user-correction";
     lifecycle.appendEvent(tenantId, userId, archival);
     await this.options.embed(archival);
@@ -44,6 +47,7 @@ export class ClaimService {
     const now = nowIso();
     const corrected: Memory = {
       id: newId(target.layer), layer: target.layer, type: target.type, scope: target.scope, content,
+      visibility: target.visibility, sensitive: target.sensitive,
       source: { authoritative: false, kind: "derived", origin: "user-correction", chain_depth: 1, extractor: "user_typed" },
       arousal: { value: estimateArousal(content), signal_sources: detectArousalSignals(content) },
       surprise: { value: estimateSurprise(content), basis: "explicit user correction" },
@@ -74,6 +78,8 @@ export class ClaimService {
     const explanation = reason.trim();
     if (!explanation) throw new Error("[nemos] invalidate reason is empty");
     const event = this.options.buildArchival(explanation, target.scope);
+    event.visibility = target.visibility;
+    event.sensitive = target.sensitive;
     event.source.origin = "user-invalidation";
     lifecycle.appendEvent(tenantId, userId, event);
     lifecycle.markSkipped(event.id);
@@ -141,9 +147,13 @@ export class ClaimService {
       storage.recordClaimKeyAlias(oldKey, nextKey, operation.id, operation.created_at, { tenantId, userId });
       storage.insertMemoryOperation(operation);
       const combined = storage.listClaimEntries(tenantId, userId, entries[0]!.space_id, nextKey);
-      const active = combined.filter((entry) => entry.status === "active" || entry.status === "disputed");
-      if (new Set(active.map((entry) => entry.canonical_object_hash)).size > 1) {
-        for (const entry of active) storage.updateMemoryBeliefState(tenantId, userId, entry.layer, entry.memory_id, "disputed");
+      const active = combined
+        .filter((entry) => entry.status === "active" || entry.status === "disputed")
+        .map((entry) => storage.get(tenantId, userId, entry.layer, entry.memory_id))
+        .filter((memory): memory is Memory => memory !== null);
+      for (const group of groupByMemoryPartition(active, userId).values()) {
+        if (new Set(group.map((m) => m.canonical_object_hash)).size < 2) continue;
+        for (const m of group) storage.updateMemoryBeliefState(tenantId, userId, m.layer, m.id, "disputed");
       }
     });
     return operation;
@@ -177,14 +187,14 @@ export class ClaimService {
       storage.applyIdentityOperation(operation);
       const mergeChanges = new Map(
         storage.listIdentityMemoryStateChanges(tenantId, userId, merged.id)
-          .map((item) => [item.memoryId, item]),
+          .map((item) => [`${item.layer}:${item.memoryId}`, item]),
       );
       for (const memory of storage.listAll(tenantId, userId)) {
         if (memory.scope !== merged.space_id || !memory.subject_id || !memory.predicate || !memory.claim_key) continue;
         if (!merged.subject_ids.includes(memory.subject_id)) continue;
         const claimKey = makeClaimKey(memory.subject_id, memory.predicate, memory.context_dimensions ?? {});
         storage.rekeyMemoryClaim(tenantId, userId, memory.layer, memory.id, claimKey);
-        const change = mergeChanges.get(memory.id);
+        const change = mergeChanges.get(`${memory.layer}:${memory.id}`);
         if (change?.superseded || (memory.belief_state ?? "active") !== change?.changedState) continue;
         storage.updateMemoryBeliefState(tenantId, userId, memory.layer, memory.id, change.previousState);
       }
@@ -195,22 +205,21 @@ export class ClaimService {
   private rekeyIdentityMemories(operation: IdentityOperation): void {
     const { storage, tenantId, userId } = this.options;
     const { space_id: scope, subject_ids: subjectIds, canonical_subject_id: canonicalSubjectId } = operation;
-    const affected: Memory[] = [];
+    const groups = new Map<string, Memory[]>();
     for (const memory of storage.listAll(tenantId, userId)) {
       if (memory.scope !== scope || !memory.subject_id || !memory.predicate || !memory.claim_key) continue;
       if (!subjectIds.includes(memory.subject_id)) continue;
       const claimKey = makeClaimKey(canonicalSubjectId, memory.predicate, memory.context_dimensions ?? {});
       storage.rekeyMemoryClaim(tenantId, userId, memory.layer, memory.id, claimKey);
       memory.claim_key = claimKey;
-      affected.push(memory);
+      const key = JSON.stringify([claimKey, memoryPartitionKey(memory, userId)]);
+      groups.set(key, [...(groups.get(key) ?? []), memory]);
     }
-    const groups = new Map<string, Memory[]>();
-    for (const memory of affected) groups.set(memory.claim_key!, [...(groups.get(memory.claim_key!) ?? []), memory]);
     for (const group of groups.values()) {
-      const hashes = new Set(group.filter((item) => !item.belief_state || item.belief_state === "active").map((item) => item.canonical_object_hash));
+      const active = group.filter((item) => !item.belief_state || item.belief_state === "active");
+      const hashes = new Set(active.map((item) => item.canonical_object_hash));
       if (hashes.size < 2) continue;
-      for (const memory of group) {
-        if (memory.belief_state && memory.belief_state !== "active") continue;
+      for (const memory of active) {
         storage.updateMemoryBeliefState(tenantId, userId, memory.layer, memory.id, "disputed");
         storage.recordIdentityMemoryStateChange({
           operationId: operation.id,

@@ -8,7 +8,7 @@ Nemos Memory 面向 AI 助理、Agent、陪伴应用和个人知识工具。它�
 
 项目以嵌入式 TypeScript SDK 交付，默认数据存储为本机 SQLite。应用可以直接接入，不需要另行部署向量数据库或记忆服务器。
 
-> 当前源码版本：`0.7.5-alpha.18`。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。该包尚未发布到 npm registry，请按下文从源码接入。
+> 当前源码版本：`0.7.5-alpha.20`。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。该包尚未发布到 npm registry，请按下文从源码接入。
 
 ## 为什么需要 Nemos Memory
 
@@ -56,7 +56,7 @@ Nemos Memory 围绕这些问题设计。它把“发生过的内容”和“系�
 
 ## 正式评测
 
-`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.18` 源码及 `Unreleased` 修复尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
+`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.20` 源码尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
 
 | 产品 | 总准确率 | 六类任务平均 | 拒答准确率 | 端到端耗时 P50 |
 |---|---:|---:|---:|---:|
@@ -92,7 +92,7 @@ npm install
 npm run build
 ```
 
-以上默认构建当前 `main` 源码，以包含 `Unreleased` 修复。只有需要复现既有发布快照时，才在安装依赖前执行 `git checkout <对应 tag>`。
+以上默认构建当前 `main` 源码。只有需要复现既有发布快照时，才在安装依赖前执行 `git checkout <对应 tag>`。
 
 `package.json` 当前为 `private: true`，因此不要运行 `npm install @nemos/sdk`。完成上述构建后，可在另一个 TypeScript 项目中从本地仓库根目录安装。将占位符替换为包含 `package.json` 的 `nemos-memory` 仓库绝对路径，并保留引号：
 
@@ -134,7 +134,9 @@ for (const item of packet.items) {
 await nemos.close();
 ```
 
-LLM 支持 Anthropic、OpenAI、智谱和自定义 Provider。Embedding 可选；未配置时仍可使用结构化、全文和时间检索。
+省略 `llm.model` 时，Anthropic、OpenAI 和智谱分别使用 `claude-fable-5-2`、`gpt-6.3-astra` 和 `glm-5.4`。升级前请核对费用和数据保留要求。Anthropic 的 [Fable 5.2 要求保留请求数据 30 天](https://platform.claude.com/docs/en/models/fable-5-2/overview)。可用 `llm.model` 固定其他型号，也可使用自定义 Provider。
+
+Embedding 可选。未配置时仍可使用结构化、全文和时间检索。全文检索对中日文做了分词（Node 内置 `Intl.Segmenter`，无额外依赖），搜「验收」能命中「交付验收标准」。旧库首次打开时会自动重建一次 FTS 索引。
 
 ## 多用户接入与数据边界
 

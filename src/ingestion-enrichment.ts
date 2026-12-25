@@ -9,6 +9,7 @@ export interface IngestionEnrichmentInput {
   originAgent?: string;
   archivalId: string;
   archivalSource?: MemorySource;
+  visibility: Memory["visibility"];
   contentDate?: string;
   profile?: ScenarioProfile;
 }
@@ -54,6 +55,7 @@ export function enrichIngestionDerived(input: IngestionEnrichmentInput): Memory[
 
   return [...deterministic, ...input.analyzedDerived].map((memory) => ({
     ...memory,
+    visibility: input.visibility,
     archival_ref: input.archivalId,
     generation: 1,
     event_at: memory.event_at ?? input.contentDate,
