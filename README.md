@@ -8,7 +8,7 @@ Nemos Memory 面向 AI 助理、Agent、陪伴应用和个人知识工具。它�
 
 项目以嵌入式 TypeScript SDK 交付，默认数据存储为本机 SQLite。应用可以直接接入，不需要另行部署向量数据库或记忆服务器。
 
-> 当前版本：`0.7.5-alpha.17`。核心写入、事实更新、召回、纠正、失效、隔离和导出链路已经可用；API 在正式版前仍可能调整。
+> 当前源码版本：`0.7.5-alpha.18`。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。该包尚未发布到 npm registry，请按下文从源码接入。
 
 ## 为什么需要 Nemos Memory
 
@@ -33,10 +33,10 @@ Nemos Memory 围绕这些问题设计。它把“发生过的内容”和“系�
 | 冲突与纠正 | 支持确认、取代、争议、人工纠正、显式失效和身份合并/拆分 |
 | 可控召回 | 组合结构化事实、全文、向量、实体、时间和证据回退通道 |
 | 长期保留 | 持久化显著性、证据数量和覆盖状态，降低陈旧琐事的召回概率 |
-| 隔离与敏感性 | 所有读写受租户、用户、scope 和敏感级别约束 |
+| 命名空间与敏感性 | 提供 `tenantId`、`userId` 命名空间以及 scope、敏感级别过滤；宿主应用负责认证和授权 |
 | 本机部署 | 默认使用 SQLite；向量能力可选，不依赖常驻服务 |
 | 可解释性 | 返回来源、召回理由和轨迹，可检查候选、过滤与排序过程 |
-| 数据主权 | 支持纠正、失效、删除以及 JSON-LD / Markdown 导出 |
+| 数据控制 | 支持纠正、失效、删除非原始派生记忆，以及 JSON-LD / Markdown 导出 |
 
 ## 工作方式
 
@@ -56,7 +56,7 @@ Nemos Memory 围绕这些问题设计。它把“发生过的内容”和“系�
 
 ## 正式评测
 
-`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。
+`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.18` 源码及 `Unreleased` 修复尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
 
 | 产品 | 总准确率 | 六类任务平均 | 拒答准确率 | 端到端耗时 P50 |
 |---|---:|---:|---:|---:|
@@ -87,16 +87,20 @@ Nemos Memory 的 469 个可追溯题目全部命中至少一个答案来源，�
 
 ```powershell
 git clone https://github.com/mmlong818/nemos-memory.git
-cd nemos-memory\sdk\typescript
+cd nemos-memory
 npm install
 npm run build
 ```
 
-在另一个 TypeScript 项目中安装本地包：
+以上默认构建当前 `main` 源码，以包含 `Unreleased` 修复。只有需要复现既有发布快照时，才在安装依赖前执行 `git checkout <对应 tag>`。
+
+`package.json` 当前为 `private: true`，因此不要运行 `npm install @nemos/sdk`。完成上述构建后，可在另一个 TypeScript 项目中从本地仓库根目录安装。将占位符替换为包含 `package.json` 的 `nemos-memory` 仓库绝对路径，并保留引号：
 
 ```powershell
-npm install <仓库路径>\sdk\typescript
+npm install "<nemos-memory仓库根目录>"
 ```
+
+安装后的包名仍为 `@nemos/sdk`，运行时入口和类型入口分别来自 `dist/index.js` 与 `dist/index.d.ts`。
 
 ## 快速开始
 
@@ -132,6 +136,24 @@ await nemos.close();
 
 LLM 支持 Anthropic、OpenAI、智谱和自定义 Provider。Embedding 可选；未配置时仍可使用结构化、全文和时间检索。
 
+## 多用户接入与数据边界
+
+在多用户平台中，先由宿主应用完成认证和租户授权，再把服务端确认的稳定 `userId` 和 `tenantId` 传给 SDK。不要直接信任客户端提交的这两个标识。`tenantId` 在 `Nemos` 配置中设置，认证后的 `userId` 传给 `forUser()`：
+
+```typescript
+const nemos = new Nemos({
+  tenantId: authenticatedTenantId,
+  storage: { type: "sqlite", path: "./nemos.db" },
+  llm: llmConfig,
+});
+
+const memory = nemos.forUser(authenticatedUserId);
+```
+
+`scope` 用于同一用户命名空间内的检索和业务上下文过滤，例如 `global` 或 `project:maolab`；它不是 ACL，也不能替代平台的鉴权、租户成员校验或资源授权。生产接入应在进入 SDK 前完成这些检查。
+
+`forget(memoryId)` 只删除当前用户命名空间中允许删除的非 `archival` 派生记忆及其相关索引。用于来源追溯的原始 `archival` 证据保持不可变；当前公开 SDK 没有 `burn` 或 `purge` API，因此不要把 `forget()` 描述为物理清除全部用户数据。需要满足整用户删除、介质擦除或法务保留策略时，应由宿主应用另行设计并验证存储生命周期。
+
 ## 主要接口
 
 | 接口 | 用途 |
@@ -143,16 +165,16 @@ LLM 支持 Anthropic、OpenAI、智谱和自定义 Provider。Embedding 可选�
 | `correct(memoryId, correction)` | 纠正事实并传播到依赖记忆 |
 | `invalidate(memoryId, reason)` | 显式使记忆失效 |
 | `resolveDispute(claimKey, winnerId)` | 解决冲突事实 |
-| `forget(memoryId)` | 删除允许删除的记忆及相关索引 |
+| `forget(memoryId)` | 删除允许删除的非原始派生记忆及相关索引；不删除 `archival` 原始证据 |
 | `export(format)` | 导出 JSON-LD 或 Markdown |
 | `explainRecall(traceId)` | 查看召回通道、过滤和排序依据 |
 
 ## 文档与开发
 
 - [架构说明](docs/architecture.md)：数据流、五层记忆、事实更新、召回与存储设计。
-- [TypeScript SDK](sdk/typescript/README.md)：初始化、写入、查询和数据操作示例。
+- [TypeScript SDK API](docs/sdk-api.md)：初始化、写入、查询和数据操作示例。
 
-在 `sdk/typescript` 目录运行完整检查：
+在仓库根目录运行完整检查：
 
 ```powershell
 npm run check

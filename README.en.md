@@ -8,7 +8,7 @@ Nemos Memory is built for AI assistants, agents, companion applications, and per
 
 It ships as an embedded TypeScript SDK backed by local SQLite. Applications can integrate it without deploying a separate vector database or memory server.
 
-> Current version: `0.7.5-alpha.17`. Core ingestion, fact evolution, recall, correction, invalidation, isolation, and export flows are available. APIs may still change before the stable release.
+> Current source version: `0.7.5-alpha.18`. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. The package has not been published to the npm registry; install it from source as described below.
 
 ## Why Nemos Memory
 
@@ -33,10 +33,10 @@ Nemos Memory separates what happened from what the system currently believes. Re
 | Conflict and correction | Confirmation, supersession, dispute, correction, invalidation, and reversible identity merge/split |
 | Controlled recall | Structured facts, full text, vectors, entities, time, and bounded evidence fallback |
 | Long-term retention | Persisted salience, evidence count, and coverage suppress stale trivia |
-| Isolation and sensitivity | Tenant, user, scope, and sensitivity constraints on every read and write |
+| Namespaces and sensitivity | `tenantId` and `userId` namespaces plus scope and sensitivity filters; authentication and authorization remain the host application's responsibility |
 | Local deployment | SQLite by default, optional vectors, and no required resident service |
 | Explainability | Provenance, recall reasons, and traces for candidate, filter, and ranking inspection |
-| Data control | Correction, invalidation, deletion, and JSON-LD / Markdown export |
+| Data control | Correction, invalidation, deletion of non-archival derived memories, and JSON-LD / Markdown export |
 
 ## How it works
 
@@ -56,7 +56,7 @@ A new fact value does not erase the old record. Nemos Memory retains history and
 
 ## Formal evaluation
 
-`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy.
+`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current `0.7.5-alpha.18` source and `Unreleased` fixes have not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
 
 | Product | Overall accuracy | Six-task macro average | Abstention accuracy | End-to-end P50 |
 |---|---:|---:|---:|---:|
@@ -87,16 +87,20 @@ Node.js 20 or later is required. The current release is integrated from source:
 
 ```powershell
 git clone https://github.com/mmlong818/nemos-memory.git
-cd nemos-memory\sdk\typescript
+cd nemos-memory
 npm install
 npm run build
 ```
 
-Install the local package into another TypeScript project:
+This builds the current `main` source by default so that `Unreleased` fixes are included. Run `git checkout <matching-tag>` before installing dependencies only when reproducing an existing release snapshot.
+
+The current `package.json` is `private: true`, so do not run `npm install @nemos/sdk`. After completing the build above, install the package from the local repository root into another TypeScript project. Replace the placeholder with the absolute path to the `nemos-memory` repository containing `package.json`, keeping the quotes:
 
 ```powershell
-npm install <repository-path>\sdk\typescript
+npm install "<nemos-memory-repository-root>"
 ```
+
+The installed package name remains `@nemos/sdk`; its runtime and type entries are `dist/index.js` and `dist/index.d.ts`.
 
 ## Quick start
 
@@ -132,6 +136,24 @@ await nemos.close();
 
 Anthropic, OpenAI, Zhipu, and custom LLM providers are supported. Embeddings are optional; structured, full-text, and temporal retrieval remain available without them.
 
+## Multi-user integration and data boundaries
+
+In a multi-user platform, authenticate the caller and authorize tenant membership in the host application first. Pass only the stable `userId` and `tenantId` established by that trusted server-side context; do not trust either identifier directly from a client request. Set `tenantId` on `Nemos` and pass the authenticated `userId` to `forUser()`:
+
+```typescript
+const nemos = new Nemos({
+  tenantId: authenticatedTenantId,
+  storage: { type: "sqlite", path: "./nemos.db" },
+  llm: llmConfig,
+});
+
+const memory = nemos.forUser(authenticatedUserId);
+```
+
+`scope` filters retrieval and business context within a user's namespace, for example `global` or `project:maolab`. It is not an ACL and does not replace authentication, tenant-membership checks, or resource authorization. Enforce those controls before entering the SDK.
+
+`forget(memoryId)` removes only deletable, non-`archival` derived memory and related indexes in the current user's namespace. Immutable `archival` source evidence remains available for provenance. The public SDK currently has no `burn` or `purge` API, so `forget()` must not be represented as physical erasure of all user data. Whole-user deletion, storage-media erasure, and legal-retention policies require a separately designed and verified host-application lifecycle.
+
 ## Main APIs
 
 | API | Purpose |
@@ -143,16 +165,16 @@ Anthropic, OpenAI, Zhipu, and custom LLM providers are supported. Embeddings are
 | `correct(memoryId, correction)` | Correct a fact and propagate the change |
 | `invalidate(memoryId, reason)` | Explicitly invalidate a memory |
 | `resolveDispute(claimKey, winnerId)` | Resolve conflicting facts |
-| `forget(memoryId)` | Remove deletable memory and related indexes |
+| `forget(memoryId)` | Remove deletable non-archival derived memory and related indexes; preserve `archival` source evidence |
 | `export(format)` | Export JSON-LD or Markdown |
 | `explainRecall(traceId)` | Inspect recall channels, filtering, and ranking |
 
 ## Documentation and development
 
 - [Architecture](docs/architecture.md): data flow, memory layers, fact evolution, recall, and storage.
-- [TypeScript SDK](sdk/typescript/README.en.md): setup, ingestion, recall, and data operation examples.
+- [TypeScript SDK API](docs/sdk-api.en.md): setup, ingestion, recall, and data operation examples.
 
-Run the complete check from `sdk/typescript`:
+Run the complete check from the repository root:
 
 ```powershell
 npm run check

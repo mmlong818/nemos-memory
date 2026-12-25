@@ -116,6 +116,13 @@ test("v0.4: sensitiveOnly:true 只返 sensitive 集合", async () => {
   for (const m of only) {
     assert.equal(m.sensitive, true, "sensitiveOnly 必须全部为 sensitive");
   }
+
+  const singleCharacter = await u.search("用", { sensitiveOnly: true });
+  assert.ok(singleCharacter.length >= 1, "中文单字查询应保留精确匹配能力");
+  assert.ok(singleCharacter.every((m) => m.sensitive === true));
+
+  const hiddenByDefault = await u.search("用");
+  assert.ok(hiddenByDefault.every((m) => m.sensitive !== true), "短查询不能绕过默认敏感隔离");
   mem.close();
 });
 

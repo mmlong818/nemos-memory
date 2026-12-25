@@ -26,15 +26,20 @@ import {
 } from "../types.js";
 import type {
   DecayCandidate,
+  IdentityMemoryStateChange,
+  IdentityMemoryStateChangeInput,
   IngestQueueRow,
   ProspectivePatch,
   SearchFilter,
   Storage,
+  StorageNamespace,
   StorylineQuery,
 } from "./types.js";
 import { cosineSimLocal } from "./row-mapper.js";
 import { nowIso } from "../utils/id.js";
 import { ensureMemoryQualityMetadata } from "../salience.js";
+import { memorySearchTokens } from "../memory-text.js";
+import { parseMemoryTimestamp } from "../memory-time.js";
 
 export class InMemoryStorage implements Storage {
   private readonly data = new Map<string, Memory>(); // key: tenant|user|layer|id
@@ -52,7 +57,20 @@ export class InMemoryStorage implements Storage {
   private readonly provenance = new Map<string, ProvenanceEdge>();
   private readonly identities = new Map<string, string>();
   private readonly identityOperations = new Map<string, IdentityOperation>();
-  private readonly claimAliases = new Map<string, string>();  // v0.3：队列内存表
+  private readonly memoryStateHistory: Array<{
+    seq: number;
+    tenantId: string;
+    userId: string;
+    layer: Layer;
+    memoryId: string;
+    changedState: NonNullable<Memory["belief_state"]>;
+  }> = [];
+  private readonly identityMemoryStateChanges = new Map<
+    string,
+    IdentityMemoryStateChangeInput & { historySeq: number }
+  >();
+  private memoryStateSequence = 0;
+  private readonly claimAliases = new Map<string, string>();
   private readonly queue = new Map<string, IngestQueueRow>();
   // v0.5：领域轴 + 前瞻
   private readonly domains = new Map<string, Domain>(); // key: t|u|id
@@ -123,7 +141,13 @@ export class InMemoryStorage implements Storage {
   listAll(tenantId: string, userId: string): Memory[] {
     const out: Memory[] = [];
     for (const layer of LAYERS) {
-      out.push(...this.list(tenantId, userId, layer, { limit: 100000 }));
+      const prefix = `${tenantId}|${userId}|${layer}|`;
+      const layerRows = [...this.data.entries()]
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([, value]) => value)
+        .sort((left, right) =>
+          right.created_at.localeCompare(left.created_at) || right.id.localeCompare(left.id));
+      out.push(...layerRows);
     }
     return out;
   }
@@ -141,21 +165,19 @@ export class InMemoryStorage implements Storage {
     topK: number,
     filter: SearchFilter = {},
   ): Memory[] {
-    const tokens = query
-      .toLowerCase()
-      .split(/\s+/)
-      .filter((t) => t.length > 0);
+    const tokens = /\p{Script=Han}/u.test(query)
+      ? memorySearchTokens(query)
+      : query.toLowerCase().split(/\s+/).filter((token) => token.length > 0);
     if (tokens.length === 0) return [];
     const scopeSet = Array.isArray(scope) && scope.length > 0 ? new Set(scope) : null;
     const singleScope = typeof scope === "string" ? scope : undefined;
     const scored: Array<{ memory: Memory; hits: number }> = [];
     for (const layer of layers) {
-      const all = this.list(tenantId, userId, layer, {
-        scope: scopeSet ? undefined : singleScope,
-        limit: 10000,
-      });
-      for (const m of all) {
+      const prefix = `${tenantId}|${userId}|${layer}|`;
+      for (const [key, m] of this.data) {
+        if (!key.startsWith(prefix)) continue;
         if (scopeSet && !scopeSet.has(m.scope)) continue;
+        if (singleScope && m.scope !== singleScope) continue;
         if (filter.sensitiveOnly) {
           if (!m.sensitive) continue;
         } else if (!filter.includeSensitive && m.sensitive) {
@@ -228,9 +250,12 @@ export class InMemoryStorage implements Storage {
   ): Memory[] {
     const scopeSet = Array.isArray(scope) && scope.length > 0 ? new Set(scope) : null;
     const singleScope = typeof scope === "string" ? scope : undefined;
-    const matches: Array<{ memory: Memory; timestamp: string }> = [];
-    for (const layer of layers) {
-      for (const memory of this.list(tenantId, userId, layer, { limit: 100000 })) {
+    const matches: Array<{ memory: Memory; timestamp: number }> = [];
+    const from = parseMemoryTimestamp(range.from);
+    const to = parseMemoryTimestamp(range.to);
+    const layerSet = new Set(layers);
+    for (const memory of this.listAll(tenantId, userId)) {
+        if (!layerSet.has(memory.layer)) continue;
         if (scopeSet && !scopeSet.has(memory.scope)) continue;
         if (singleScope && memory.scope !== singleScope) continue;
         if (filter.sensitiveOnly && !memory.sensitive) continue;
@@ -238,13 +263,14 @@ export class InMemoryStorage implements Storage {
         if (!filter.includeCold && memory.cold) continue;
         if (!filter.includeInvalidated && memory.belief_state && memory.belief_state !== "active") continue;
         if (filter.viewer && !canView(memory.visibility, filter.viewer)) continue;
-        const timestamp = memory.event_at ?? memory.valid_at ?? memory.created_at;
-        if (range.from && timestamp < range.from) continue;
-        if (range.to && timestamp > range.to) continue;
+        const timestamp = parseMemoryTimestamp(memory.event_at ?? memory.valid_at ?? memory.created_at);
+        if (timestamp === null) continue;
+        if (from !== null && timestamp < from) continue;
+        if (to !== null && timestamp > to) continue;
         matches.push({ memory, timestamp });
-      }
     }
-    matches.sort((left, right) => right.timestamp.localeCompare(left.timestamp));
+    matches.sort((left, right) =>
+      right.timestamp - left.timestamp || right.memory.id.localeCompare(left.memory.id));
     return matches.slice(0, topK).map((item) => item.memory);
   }
   delete(tenantId: string, userId: string, layer: Layer, id: string): void {
@@ -330,7 +356,7 @@ export class InMemoryStorage implements Storage {
   }
   // v0.7.1 事实收敛 -----------------------------------------------------------
   listClaimEntries(tenantId: string, userId: string, spaceId: string, claimKey: string): ClaimIndexEntry[] {
-    const canonical = this.resolveCanonicalClaimKey(claimKey);
+    const canonical = this.resolveCanonicalClaimKey(claimKey, { tenantId, userId });
     const prefix = `${tenantId}|${userId}|${spaceId}|${canonical}|`;
     return [...this.claims.entries()].filter(([key]) => key.startsWith(prefix)).map(([, value]) => ({ ...value }));
   }
@@ -348,6 +374,8 @@ export class InMemoryStorage implements Storage {
     if (layer === "archival") return;
     const memory = this.data.get(this.key(tenantId, userId, layer, id));
     if (!memory) return;
+    const previousState = memory.belief_state ?? "active";
+    const changedState = state ?? "active";
     if (state && state !== "active") memory.belief_state = state;
     else delete memory.belief_state;
     if (opts.invalidAt) memory.invalid_at = opts.invalidAt;
@@ -359,6 +387,17 @@ export class InMemoryStorage implements Storage {
         entry.status = state ?? "active";
         entry.updated_at = nowIso();
       }
+    }
+    if (previousState !== changedState) {
+      this.memoryStateSequence += 1;
+      this.memoryStateHistory.push({
+        seq: this.memoryStateSequence,
+        tenantId,
+        userId,
+        layer,
+        memoryId: id,
+        changedState,
+      });
     }
   }
   addMemorySourceEvent(tenantId: string, userId: string, layer: Layer, id: string, sourceEventId: string): void {
@@ -376,18 +415,54 @@ export class InMemoryStorage implements Storage {
       memory.claim_key = claimKey;
       this.upsertClaimEntry({ ...entry, claim_key: claimKey, updated_at: nowIso() });
     }
-  }  recordClaimKeyAlias(oldClaimKey: string, canonicalClaimKey: string, _operationId: string, _createdAt: string): void {
-    this.claimAliases.set(oldClaimKey, canonicalClaimKey);
   }
-  resolveCanonicalClaimKey(claimKey: string): string {
+  recordClaimKeyAlias(
+    oldClaimKey: string,
+    canonicalClaimKey: string,
+    operationId: string,
+    _createdAt: string,
+    namespace?: StorageNamespace,
+  ): void {
+    const operationOwner = this.operations.get(operationId);
+    if (operationOwner && namespace) {
+      const userMismatch = namespace.userId !== undefined && namespace.userId !== operationOwner.user_id;
+      if (namespace.tenantId !== operationOwner.tenant_id || userMismatch) {
+        throw new Error(`[nemos] claim alias namespace does not match operation owner: ${operationId}`);
+      }
+    }
+    const owner = operationOwner
+      ? { tenantId: operationOwner.tenant_id, userId: operationOwner.user_id }
+      : namespace;
+    this.claimAliases.set(this.claimAliasKey(oldClaimKey, owner), canonicalClaimKey);
+  }
+  resolveCanonicalClaimKey(claimKey: string, namespace?: StorageNamespace): string {
     let current = claimKey;
     const visited = new Set<string>();
-    while (this.claimAliases.has(current) && !visited.has(current)) {
+    while (!visited.has(current)) {
       visited.add(current);
-      current = this.claimAliases.get(current)!;
+      const next = namespace?.userId !== undefined
+        ? this.claimAliases.get(this.claimAliasKey(current, namespace))
+        : this.resolveUnambiguousMemoryAlias(current, namespace?.tenantId);
+      if (!next) break;
+      current = next;
     }
     return current;
-  }  insertMemoryOperation(operation: MemoryOperation): void {
+  }
+  private claimAliasKey(claimKey: string, namespace?: StorageNamespace): string {
+    return JSON.stringify([namespace?.tenantId ?? null, namespace?.userId ?? null, claimKey]);
+  }
+  private resolveUnambiguousMemoryAlias(claimKey: string, tenantId?: string): string | undefined {
+    const candidates = new Set<string>();
+    for (const [rawKey, canonical] of this.claimAliases) {
+      const parsed = JSON.parse(rawKey) as [string | null, string | null, string];
+      if (parsed[2] !== claimKey) continue;
+      if (tenantId !== undefined && parsed[0] !== tenantId) continue;
+      candidates.add(canonical);
+      if (candidates.size > 1) return undefined;
+    }
+    return candidates.values().next().value as string | undefined;
+  }
+  insertMemoryOperation(operation: MemoryOperation): void {
     if (!this.operations.has(operation.id)) this.operations.set(operation.id, { ...operation, subject_memory_ids: [...operation.subject_memory_ids] });
   }
   listMemoryOperations(tenantId: string, userId: string, claimKey?: string): MemoryOperation[] {
@@ -424,6 +499,44 @@ export class InMemoryStorage implements Storage {
   getIdentityOperation(tenantId: string, userId: string, operationId: string): IdentityOperation | null {
     const operation = this.identityOperations.get(operationId);
     return operation && operation.tenant_id === tenantId && operation.user_id === userId ? { ...operation, subject_ids: [...operation.subject_ids] } : null;
+  }
+  recordIdentityMemoryStateChange(change: IdentityMemoryStateChangeInput): void {
+    const historySeq = this.memoryStateHistory
+      .filter((entry) =>
+        entry.tenantId === change.tenantId
+        && entry.userId === change.userId
+        && entry.layer === change.layer
+        && entry.memoryId === change.memoryId
+        && entry.changedState === change.changedState)
+      .reduce((max, entry) => Math.max(max, entry.seq), 0);
+    const key = JSON.stringify([
+      change.tenantId,
+      change.userId,
+      change.operationId,
+      change.layer,
+      change.memoryId,
+    ]);
+    this.identityMemoryStateChanges.set(key, { ...change, historySeq });
+  }
+  listIdentityMemoryStateChanges(
+    tenantId: string,
+    userId: string,
+    operationId: string,
+  ): IdentityMemoryStateChange[] {
+    return [...this.identityMemoryStateChanges.values()]
+      .filter((change) =>
+        change.tenantId === tenantId
+        && change.userId === userId
+        && change.operationId === operationId)
+      .map(({ historySeq, ...change }) => ({
+        ...change,
+        superseded: this.memoryStateHistory.some((entry) =>
+          entry.tenantId === change.tenantId
+          && entry.userId === change.userId
+          && entry.layer === change.layer
+          && entry.memoryId === change.memoryId
+          && entry.seq > historySeq),
+      }));
   }
   // v0.3 新增 ----------------------------------------------------------------
   findById(tenantId: string, userId: string, id: string): Memory | null {
@@ -497,14 +610,20 @@ export class InMemoryStorage implements Storage {
     return full;
   }
 
-  getQueueRow(id: string): IngestQueueRow | null {
-    return this.queue.get(id) ?? null;
+  getQueueRow(id: string, namespace?: StorageNamespace): IngestQueueRow | null {
+    const row = this.queue.get(id) ?? null;
+    return row && this.queueRowMatchesNamespace(row, namespace) ? row : null;
   }
 
-  takeNextQueued(readyAt = new Date().toISOString()): IngestQueueRow | null {
+  takeNextQueued(
+    readyAt = new Date().toISOString(),
+    namespace?: StorageNamespace,
+  ): IngestQueueRow | null {
     const arr: IngestQueueRow[] = [];
     for (const r of this.queue.values()) {
-      if (r.status === "queued" && r.next_attempt_at <= readyAt) arr.push(r);
+      if (r.status === "queued" && r.next_attempt_at <= readyAt && this.queueRowMatchesNamespace(r, namespace)) {
+        arr.push(r);
+      }
     }
     arr.sort((a, b) => a.next_attempt_at.localeCompare(b.next_attempt_at) || a.created_at.localeCompare(b.created_at));
     const next = arr[0] ?? null;
@@ -526,9 +645,10 @@ export class InMemoryStorage implements Storage {
       derived_count?: number | null;
       next_attempt_at?: string;
     },
+    namespace?: StorageNamespace,
   ): void {
     const r = this.queue.get(id);
-    if (!r) return;
+    if (!r || !this.queueRowMatchesNamespace(r, namespace)) return;
     if (patch.status !== undefined) r.status = patch.status;
     if (patch.attempts !== undefined) r.attempts = patch.attempts;
     if (patch.last_error !== undefined) r.last_error = patch.last_error;
@@ -538,11 +658,11 @@ export class InMemoryStorage implements Storage {
     r.updated_at = new Date().toISOString();
   }
 
-  resetStaleAnalyzing(leaseMs = 0): number {
+  resetStaleAnalyzing(leaseMs = 0, namespace?: StorageNamespace): number {
     const cutoff = leaseMs > 0 ? new Date(Date.now() - leaseMs).toISOString() : null;
     let n = 0;
     for (const r of this.queue.values()) {
-      if (r.status === "analyzing") {
+      if (r.status === "analyzing" && this.queueRowMatchesNamespace(r, namespace)) {
         if (cutoff && r.updated_at >= cutoff) continue;
         r.status = "queued";
         r.updated_at = new Date().toISOString();
@@ -551,6 +671,12 @@ export class InMemoryStorage implements Storage {
       }
     }
     return n;
+  }
+
+  private queueRowMatchesNamespace(row: IngestQueueRow, namespace?: StorageNamespace): boolean {
+    if (!namespace) return true;
+    return row.tenant_id === namespace.tenantId
+      && (namespace.userId === undefined || row.user_id === namespace.userId);
   }
 
   listPendingByUser(tenantId: string, userId: string): IngestQueueRow[] {
@@ -582,13 +708,15 @@ export class InMemoryStorage implements Storage {
     m.stability = nextStability;
   }
 
-  listDecayCandidates(limit = 500): DecayCandidate[] {
+  listDecayCandidates(limit = 500, namespace?: StorageNamespace): DecayCandidate[] {
     const out: DecayCandidate[] = [];
     for (const m of this.data.values()) {
       if (m.layer === "archival") continue;
       if (m.archival_protected) continue;
       const parts = this.findKeyFor(m);
       if (!parts) continue;
+      if (namespace && parts.tenant !== namespace.tenantId) continue;
+      if (namespace?.userId !== undefined && parts.user !== namespace.userId) continue;
       out.push({
         id: m.id,
         layer: m.layer,
@@ -980,6 +1108,8 @@ export class InMemoryStorage implements Storage {
     this.data.clear();
     this.embeddings.clear();
     this.queue.clear();
+    this.memoryStateHistory.length = 0;
+    this.identityMemoryStateChanges.clear();
     this.domains.clear();
     this.memDomains.clear();
     this.affinity.clear();

@@ -6,16 +6,24 @@
 
 ## 安装
 
+当前包尚未发布到 npm registry，需从仓库根目录安装和构建：
+
 ```powershell
+git clone https://github.com/mmlong818/nemos-memory.git
+cd nemos-memory
 npm install
 npm run build
 ```
 
-本地接入：
+以上默认构建当前 `main` 源码。只有需要复现既有发布快照时，才在安装依赖前执行 `git checkout <对应 tag>`。
+
+构建完成后，在另一个 TypeScript 项目中从本地仓库根目录接入。将占位符替换为包含 `package.json` 的 `nemos-memory` 仓库绝对路径，并保留引号：
 
 ```powershell
-npm install <仓库路径>\sdk\typescript
+npm install "<nemos-memory仓库根目录>"
 ```
+
+安装后的包名为 `@nemos/sdk`，运行时和类型入口分别为 `dist/index.js` 与 `dist/index.d.ts`。
 
 ## 初始化
 
@@ -32,6 +40,8 @@ const user = nemos.forUser("user-001");
 ```
 
 `storage` 也可使用 `{ type: "memory" }` 进行临时运行。Embedding 可省略；LLM 还支持 `anthropic`、`openai` 和自定义 Provider。
+
+多用户平台必须先由宿主应用完成认证和租户授权，再把服务端确认的稳定 `tenantId` 传入 `Nemos` 配置，并把可信 `userId` 传给 `forUser()`。不要直接信任客户端提交的身份标识。`scope` 只用于同一用户命名空间内的检索和业务上下文过滤，不是 ACL，不能替代平台鉴权、租户成员校验或资源授权。
 
 ## 写入与召回
 
@@ -55,6 +65,12 @@ if (packet.reliable) {
 ```
 
 `recall()` 返回结构化 `MemoryPacket`。`search()` 提供兼容的数组视图；`getRelevantContext()` 生成提示词上下文；`explainRecall()` 返回召回轨迹。
+
+### 时间检索
+
+`recall(query, { now })` 的 `now` 带显式 UTC offset（如 `+08:00`）时，“今天/昨天”按该固定 offset 的自然日计算；无 offset 或省略 `now` 时默认 UTC，不依赖本机时区。不推断 IANA 时区或夏令时（DST）。
+
+`timeRange.from` / `timeRange.to` 可使用带 offset 的 ISO 8601 时间戳；比较按 epoch 时间进行，相同 epoch 的不同 offset 表示等价。
 
 ## 显式结构化事实
 
@@ -107,7 +123,7 @@ const status = await user.getIngestStatus(handle.id);
 - `coding`
 - `voice-transcript`
 
-场景会影响抽取重点、允许的记忆层、时间处理和敏感性，但不会放宽不可变来源和用户隔离约束。
+场景会影响抽取重点、允许的记忆层、时间处理和敏感性，但不会改变不可变来源约束，也不能替代宿主应用的授权检查。
 
 ## 数据操作
 
@@ -119,6 +135,14 @@ await user.forget(memoryId);
 const json = await user.export("json-ld");
 const markdown = await user.export("markdown");
 ```
+
+`forget(memoryId)` 只删除当前用户命名空间中允许删除的非 `archival` 派生记忆及相关索引。原始 `archival` 证据保持不可变；当前公开 SDK 没有 `burn` 或 `purge` API，不能把 `forget()` 描述为物理清除全部用户数据。
+
+## 性能与规模
+
+SQLite 的中文无向量回退在当前 tenant/user 范围内扫描文本。为兼容存量非 canonical 时间，时间检索使用 epoch 表达式，不能充分复用旧的文本时间索引。
+
+全量 `export()` 一次性物化用户的全部记录，内存占用随记录量增长。本轮最终基准未重跑。
 
 ## 关闭
 

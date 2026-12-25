@@ -11,8 +11,9 @@
 // 实例指向同一 DB（SQLite 的写锁保证安全；后续 v0.4 可加 row-level claim）。
 
 import { analyze } from "./analyzer.js";
+import { enrichIngestionDerived } from "./ingestion-enrichment.js";
 import { resolveScenario } from "./prompts.js";
-import { resolveDecayConfig, runDecayScan, type DecayConfig } from "./decay.js";
+import { decideDecay, resolveDecayConfig, type DecayConfig } from "./decay.js";
 import {
   resolveReflectConfig,
   runReflect,
@@ -31,6 +32,7 @@ import {
   type ScenarioProfile,
 } from "./types.js";
 import type { IngestQueueRow, Storage } from "./storage.js";
+import type { StorageNamespace } from "./storage/types.js";
 import { newId, nowIso } from "./utils/id.js";
 import type { LifecycleOrchestrator } from "./lifecycle.js";
 
@@ -96,7 +98,10 @@ export class NemosWorker {
     this.reflectConfig = resolveReflectConfig(config);
 
     // 崩溃恢复（analyzingLeaseMs>0 时按租约窗口，避免多实例共库互抢在途任务）
-    const reset = deps.storage.resetStaleAnalyzing(config.worker?.analyzingLeaseMs ?? 0);
+    const reset = deps.storage.resetStaleAnalyzing(
+      config.worker?.analyzingLeaseMs ?? 0,
+      { tenantId: this.features.tenantId },
+    );
     if (reset > 0) {
       deps.log("info", `[nemos worker] 启动恢复：${reset} 个 'analyzing' → 'queued'`);
     }
@@ -210,9 +215,48 @@ export class NemosWorker {
     }
   }
 
-  /** v0.4：调用方手动跑一次 decay scan。 */
-  runDecayScanNow(nowMs?: number): { scanned: number; cooled: number } {
-    return runDecayScan(this.deps.storage, this.decayConfig, this.deps.log, nowMs);
+  /**
+   * 手动跑一次实例级 decay scan。省略 namespace 时仍限定当前实例 tenant；
+   * UserMemory 会显式传 tenant + user，管理员全库维护使用底层 runDecayScan。
+   */
+  runDecayScanNow(nowMs?: number, namespace?: StorageNamespace): { scanned: number; cooled: number } {
+    const scopedNamespace = namespace ?? { tenantId: this.features.tenantId };
+    if (scopedNamespace.tenantId !== this.features.tenantId) {
+      throw new Error("[nemos worker] decay namespace must match the worker tenant");
+    }
+    if (!this.decayConfig.enabled) return { scanned: 0, cooled: 0 };
+    const nowMsResolved = nowMs ?? Date.now();
+    const now = new Date(nowMsResolved).toISOString();
+    const candidates = this.deps.storage.listDecayCandidates(5000, scopedNamespace);
+    let cooled = 0;
+    for (const candidate of candidates) {
+      const decision = decideDecay(candidate, this.decayConfig, nowMsResolved);
+      this.deps.storage.updateDecayMeta(
+        candidate.tenant_id,
+        candidate.user_id,
+        candidate.layer,
+        candidate.id,
+        decision.retrievability,
+        now,
+      );
+      if (decision.shouldMarkCold) {
+        this.deps.storage.markCold(
+          candidate.tenant_id,
+          candidate.user_id,
+          candidate.layer,
+          candidate.id,
+          now,
+        );
+        cooled++;
+      }
+    }
+    this.deps.log("info", "[nemos decay] scan finished", {
+      scanned: candidates.length,
+      cooled,
+      tenantId: scopedNamespace.tenantId,
+      userId: scopedNamespace.userId,
+    });
+    return { scanned: candidates.length, cooled };
   }
 
   /** 持久化 event_seq 游标判定自动 reflect，进程重启不会重复消费旧批次。 */
@@ -287,7 +331,7 @@ export class NemosWorker {
 
   /** 查询某队列任务状态。 */
   getStatus(id: string): IngestStatusInfo | null {
-    const r = this.deps.storage.getQueueRow(id);
+    const r = this.deps.storage.getQueueRow(id, { tenantId: this.features.tenantId });
     if (!r) return null;
     const info: IngestStatusInfo = {
       id: r.id,
@@ -302,6 +346,7 @@ export class NemosWorker {
   }
 
   listPending(tenantId: string, userId: string): IngestStatusInfo[] {
+    if (tenantId !== this.features.tenantId) return [];
     const rows = this.deps.storage.listPendingByUser(tenantId, userId);
     return rows.map((r) => {
       const info: IngestStatusInfo = {
@@ -369,7 +414,7 @@ export class NemosWorker {
         const now = Date.now();
         if (now - this.lastDecayScanMs >= this.decayConfig.scanIntervalMs) {
           try {
-            runDecayScan(this.deps.storage, this.decayConfig, this.deps.log);
+            this.runDecayScanNow(undefined, { tenantId: this.features.tenantId });
           } catch (e) {
             this.deps.log("warn", "[nemos worker] decay-scan 失败", {
               err: e instanceof Error ? e.message : String(e),
@@ -379,8 +424,11 @@ export class NemosWorker {
         }
       }
 
-      const row = this.deps.storage.takeNextQueued();
+      const row = this.deps.storage.takeNextQueued(undefined, { tenantId: this.features.tenantId });
       if (!row) return;
+      if (row.tenant_id !== this.features.tenantId) {
+        throw new Error(`[nemos worker] storage returned queue row outside tenant namespace: ${row.id}`);
+      }
       await this.processOne(row);
     } finally {
       this.ticking = false;
@@ -389,8 +437,9 @@ export class NemosWorker {
 
   private async processOne(row: IngestQueueRow): Promise<void> {
     const attempts = row.attempts + 1;
+    const namespace = { tenantId: this.features.tenantId };
     // takeNextQueued 已原子认领（status=analyzing），这里只记 attempts
-    this.deps.storage.updateQueueStatus(row.id, { attempts });
+    this.deps.storage.updateQueueStatus(row.id, { attempts }, namespace);
 
     try {
       const derivedCount = await this.runJob(row);
@@ -400,7 +449,7 @@ export class NemosWorker {
         completed_at: now,
         derived_count: derivedCount,
         last_error: null,
-      });
+      }, namespace);
       this.notifyDone(row.id);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -419,7 +468,7 @@ export class NemosWorker {
           status: "failed",
           last_error: msg,
           completed_at: nowIso(),
-        });
+        }, namespace);
         this.notifyDone(row.id);
         return;
       }
@@ -428,7 +477,7 @@ export class NemosWorker {
         status: "queued",
         last_error: msg,
         next_attempt_at: new Date(Date.now() + wait).toISOString(),
-      });
+      }, namespace);
     }
   }
 
@@ -451,14 +500,14 @@ export class NemosWorker {
    */
   private async runJob(row: IngestQueueRow): Promise<number> {
     const cached = this.deps.lifecycle.loadExtraction(row.archival_id);
-    let derived: Memory[];
+    const scenarioRaw = row.scenario_json
+      ? (JSON.parse(row.scenario_json) as string | ScenarioProfile)
+      : undefined;
+    const profile = resolveScenario(scenarioRaw);
+    let analyzedDerived: Memory[];
     if (cached) {
-      derived = cached;
+      analyzedDerived = cached;
     } else {
-      const scenarioRaw = row.scenario_json
-        ? (JSON.parse(row.scenario_json) as string | ScenarioProfile)
-        : undefined;
-      const profile = resolveScenario(scenarioRaw);
       const perspectives = row.perspectives_json
         ? (JSON.parse(row.perspectives_json) as Perspective[])
         : undefined;
@@ -468,21 +517,19 @@ export class NemosWorker {
         doubleCheck: perspectives?.length ? false : this.features.features?.doubleCheck !== false,
         perspectives,
       });
-      derived = result.derived.map((memory) => ({ ...memory, archival_ref: row.archival_id, generation: 1 }));
+      analyzedDerived = result.derived;
     }
     const archival = this.deps.storage.findById(row.tenant_id, row.user_id, row.archival_id);
-    if (archival) {
-      derived = derived.map((memory) => ({
-        ...memory,
-        source: {
-          ...memory.source,
-          speaker_id: archival.source.speaker_id,
-          subject_id: archival.source.subject_id,
-          conversation_id: archival.source.conversation_id,
-          source_message_id: archival.source.source_message_id,
-        },
-      }));
-    }
+    const derived = enrichIngestionDerived({
+      content: row.content,
+      analyzedDerived,
+      scope: row.scope,
+      originAgent: row.origin_agent ?? undefined,
+      archivalId: row.archival_id,
+      archivalSource: archival?.source,
+      contentDate: row.content_date ?? undefined,
+      profile,
+    });
     this.deps.lifecycle.recordExtraction(row.archival_id, derived);
     const result = await this.deps.lifecycle.processDerived(row.tenant_id, row.user_id, row.archival_id, derived);
     this.deps.lifecycle.markScheduled(row.archival_id, { background: true });

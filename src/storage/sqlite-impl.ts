@@ -35,9 +35,12 @@ import {
 } from "../types.js";
 import type {
   DecayCandidate,
+  IdentityMemoryStateChange,
+  IdentityMemoryStateChangeInput,
   IngestQueueRow,
   SearchFilter,
   Storage,
+  StorageNamespace,
   StorylineQuery,
 } from "./types.js";
 import { applyMigrations, tryLoadSqliteVec } from "./schema.js";
@@ -64,6 +67,8 @@ import type {
   Prospective,
 } from "../types.js";
 import type { ProspectivePatch } from "./types.js";
+import { memorySearchTokens } from "../memory-text.js";
+import { parseMemoryTimestamp } from "../memory-time.js";
 
 export class SqliteStorage implements Storage {
   private readonly db: Database.Database;
@@ -77,6 +82,8 @@ export class SqliteStorage implements Storage {
     this.db.pragma("foreign_keys = ON");
     // 多写者时排队等锁而非立即抛 SQLITE_BUSY（多进程/多实例的前提）
     this.db.pragma("busy_timeout = 5000");
+    this.db.function("nemos_memory_epoch", { deterministic: true }, (value: unknown) =>
+      parseMemoryTimestamp(value));
     this.vecEnabled = tryLoadSqliteVec(this.db);
     applyMigrations(this.db);
   }
@@ -293,7 +300,12 @@ export class SqliteStorage implements Storage {
   listAll(tenantId: string, userId: string): Memory[] {
     const out: Memory[] = [];
     for (const layer of LAYERS) {
-      out.push(...this.list(tenantId, userId, layer, { limit: 1000 }));
+      const rows = this.db.prepare(
+        `SELECT * FROM ${layer}
+          WHERE tenant_id = ? AND user_id = ?
+          ORDER BY created_at DESC, id DESC`,
+      ).all(tenantId, userId) as RowMemory[];
+      out.push(...rows.map(rowToMemory));
     }
     return out;
   }
@@ -314,6 +326,9 @@ export class SqliteStorage implements Storage {
     topK: number,
     filter: SearchFilter = {},
   ): Memory[] {
+    if (/\p{Script=Han}/u.test(query)) {
+      return this.searchCjkText(tenantId, userId, query, layers, scope, topK, filter);
+    }
     const safeQuery = sanitizeFtsQuery(query);
     if (!safeQuery) return [];
     const out: Array<{ memory: Memory; rank: number }> = [];
@@ -366,6 +381,51 @@ export class SqliteStorage implements Storage {
     return out.slice(0, topK).map((x) => x.memory);
   }
 
+  private searchCjkText(
+    tenantId: string,
+    userId: string,
+    query: string,
+    layers: Layer[],
+    scope: string | string[] | undefined,
+    topK: number,
+    filter: SearchFilter,
+  ): Memory[] {
+    const allTokens = memorySearchTokens(query);
+    const tokens = allTokens.length <= 24
+      ? allTokens
+      : [...new Set([...allTokens.slice(0, 12), ...allTokens.slice(-12)])];
+    if (tokens.length === 0) return [];
+    const matches: Array<{ memory: Memory; hits: number }> = [];
+    for (const layer of layers) {
+      const scoreSql = tokens.map(() => "CASE WHEN instr(lower(m.content), ?) > 0 THEN 1 ELSE 0 END").join(" + ");
+      let sql = `SELECT m.*, (${scoreSql}) AS lexical_hits
+        FROM ${layer} m
+        WHERE m.tenant_id = ? AND m.user_id = ?`;
+      const params: unknown[] = [...tokens, tenantId, userId];
+      sql = this.appendScopeFilter(sql, params, scope);
+      if (filter.sensitiveOnly) {
+        sql += " AND m.sensitive = 1";
+      } else if (!filter.includeSensitive) {
+        sql += " AND m.sensitive = 0";
+      }
+      if (!filter.includeCold) sql += " AND m.cold = 0";
+      if (!filter.includeInvalidated) sql += " AND m.belief_state = 'active'";
+      sql = this.appendVisibilityFilter(sql, params, filter, "m");
+      sql += ` AND (${tokens.map(() => "instr(lower(m.content), ?) > 0").join(" OR ")})
+        ORDER BY lexical_hits DESC, m.created_at DESC, m.id DESC LIMIT ?`;
+      params.push(...tokens, topK);
+      const rows = this.db.prepare(sql).all(...params) as Array<RowMemory & { lexical_hits: number }>;
+      for (const row of rows) {
+        matches.push({ memory: rowToMemory(row), hits: row.lexical_hits });
+      }
+    }
+    matches.sort((left, right) =>
+      right.hits - left.hits
+      || right.memory.created_at.localeCompare(left.memory.created_at)
+      || right.memory.id.localeCompare(left.memory.id));
+    return matches.slice(0, topK).map((item) => item.memory);
+  }
+
   searchEmbedding(
     tenantId: string,
     userId: string,
@@ -404,8 +464,10 @@ export class SqliteStorage implements Storage {
     topK: number,
     filter: SearchFilter = {},
   ): Memory[] {
-    const matches: Array<{ memory: Memory; timestamp: string }> = [];
+    const matches: Array<{ memory: Memory; timestamp: number }> = [];
     const timeExpr = "COALESCE(event_at, valid_at, created_at)";
+    const from = parseMemoryTimestamp(range.from);
+    const to = parseMemoryTimestamp(range.to);
     for (const layer of layers) {
       let sql = `SELECT * FROM ${layer} WHERE tenant_id = ? AND user_id = ?`;
       const params: unknown[] = [tenantId, userId];
@@ -418,23 +480,25 @@ export class SqliteStorage implements Storage {
       if (!filter.includeCold) sql += " AND cold = 0";
       if (!filter.includeInvalidated) sql += " AND belief_state = 'active'";
       sql = this.appendVisibilityFilter(sql, params, filter, layer);
-      if (range.from) {
-        sql += ` AND ${timeExpr} >= ?`;
-        params.push(range.from);
+      if (from !== null) {
+        sql += ` AND nemos_memory_epoch(${timeExpr}) >= ?`;
+        params.push(from);
       }
-      if (range.to) {
-        sql += ` AND ${timeExpr} <= ?`;
-        params.push(range.to);
+      if (to !== null) {
+        sql += ` AND nemos_memory_epoch(${timeExpr}) <= ?`;
+        params.push(to);
       }
-      sql += ` ORDER BY ${timeExpr} DESC LIMIT ?`;
+      sql += ` ORDER BY nemos_memory_epoch(${timeExpr}) DESC, id DESC LIMIT ?`;
       params.push(topK);
       const rows = this.db.prepare(sql).all(...params) as RowMemory[];
       for (const row of rows) {
         const memory = rowToMemory(row);
-        matches.push({ memory, timestamp: memory.event_at ?? memory.valid_at ?? memory.created_at });
+        const timestamp = parseMemoryTimestamp(memory.event_at ?? memory.valid_at ?? memory.created_at);
+        if (timestamp !== null) matches.push({ memory, timestamp });
       }
     }
-    matches.sort((left, right) => right.timestamp.localeCompare(left.timestamp));
+    matches.sort((left, right) =>
+      right.timestamp - left.timestamp || right.memory.id.localeCompare(left.memory.id));
     return matches.slice(0, topK).map((item) => item.memory);
   }
   /** scope 条件拼接（两条扫描路径共用）。 */
@@ -691,12 +755,12 @@ export class SqliteStorage implements Storage {
     return queueOps.enqueueIngest(this.db, row);
   }
 
-  getQueueRow(id: string): IngestQueueRow | null {
-    return queueOps.getQueueRow(this.db, id);
+  getQueueRow(id: string, namespace?: StorageNamespace): IngestQueueRow | null {
+    return queueOps.getQueueRow(this.db, id, namespace);
   }
 
-  takeNextQueued(now?: string): IngestQueueRow | null {
-    return queueOps.takeNextQueued(this.db, now);
+  takeNextQueued(now?: string, namespace?: StorageNamespace): IngestQueueRow | null {
+    return queueOps.takeNextQueued(this.db, now, namespace);
   }
 
   updateQueueStatus(
@@ -709,12 +773,13 @@ export class SqliteStorage implements Storage {
       derived_count?: number | null;
       next_attempt_at?: string;
     },
+    namespace?: StorageNamespace,
   ): void {
-    queueOps.updateQueueStatus(this.db, id, patch);
+    queueOps.updateQueueStatus(this.db, id, patch, namespace);
   }
 
-  resetStaleAnalyzing(leaseMs = 0): number {
-    return queueOps.resetStaleAnalyzing(this.db, leaseMs);
+  resetStaleAnalyzing(leaseMs = 0, namespace?: StorageNamespace): number {
+    return queueOps.resetStaleAnalyzing(this.db, leaseMs, namespace);
   }
 
   listPendingByUser(tenantId: string, userId: string): IngestQueueRow[] {
@@ -740,10 +805,18 @@ export class SqliteStorage implements Storage {
   rekeyMemoryClaim(tenantId: string, userId: string, layer: Layer, id: string, claimKey: string): void {
     claimOps.rekeyMemoryClaim(this.db, tenantId, userId, layer, id, claimKey);
   }
-  recordClaimKeyAlias(oldClaimKey: string, canonicalClaimKey: string, operationId: string, createdAt: string): void {
-    claimOps.recordClaimKeyAlias(this.db, oldClaimKey, canonicalClaimKey, operationId, createdAt);
+  recordClaimKeyAlias(
+    oldClaimKey: string,
+    canonicalClaimKey: string,
+    operationId: string,
+    createdAt: string,
+    namespace?: StorageNamespace,
+  ): void {
+    claimOps.recordClaimKeyAlias(this.db, oldClaimKey, canonicalClaimKey, operationId, createdAt, namespace);
   }
-  resolveCanonicalClaimKey(claimKey: string): string { return claimOps.resolveCanonicalClaimKey(this.db, claimKey); }
+  resolveCanonicalClaimKey(claimKey: string, namespace?: StorageNamespace): string {
+    return claimOps.resolveCanonicalClaimKey(this.db, claimKey, namespace);
+  }
   insertMemoryOperation(operation: MemoryOperation): void { claimOps.insertMemoryOperation(this.db, operation); }
   listMemoryOperations(tenantId: string, userId: string, claimKey?: string): MemoryOperation[] {
     return claimOps.listMemoryOperations(this.db, tenantId, userId, claimKey);
@@ -762,13 +835,23 @@ export class SqliteStorage implements Storage {
   getIdentityOperation(tenantId: string, userId: string, operationId: string): IdentityOperation | null {
     return claimOps.getIdentityOperation(this.db, tenantId, userId, operationId);
   }
+  recordIdentityMemoryStateChange(change: IdentityMemoryStateChangeInput): void {
+    claimOps.recordIdentityMemoryStateChange(this.db, change);
+  }
+  listIdentityMemoryStateChanges(
+    tenantId: string,
+    userId: string,
+    operationId: string,
+  ): IdentityMemoryStateChange[] {
+    return claimOps.listIdentityMemoryStateChanges(this.db, tenantId, userId, operationId);
+  }
   // ============ v0.4：decay / reflect 支持（委托给 decayOps） ============
 
   touchAccess(tenantId: string, userId: string, layer: Layer, id: string, nextStability: number): void {
     decayOps.touchAccess(this.db, tenantId, userId, layer, id, nextStability);
   }
-  listDecayCandidates(limit?: number): DecayCandidate[] {
-    return decayOps.listDecayCandidates(this.db, limit);
+  listDecayCandidates(limit?: number, namespace?: StorageNamespace): DecayCandidate[] {
+    return decayOps.listDecayCandidates(this.db, limit, namespace);
   }
   markCold(tenantId: string, userId: string, layer: Layer, id: string, coldAt: string): void {
     decayOps.markCold(this.db, tenantId, userId, layer, id, coldAt);

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+The following changes are implemented and have passed local checks. This batch remains unreleased and has no new benchmark results.
+
+- Scoped queue processing, status access, and recovery to the tenant, and claim-key aliases to the tenant and user namespace.
+- Unified synchronous and background ingestion enrichment, including source identity, content dates, controlled assertions, and retry-cache semantics.
+- Protected identity split from restoring belief states changed independently of the corresponding merge.
+- Scoped user-triggered decay to the calling tenant and user, and worker maintenance to its tenant.
+- Removed the per-layer record cap from full exports while retaining tenant and user boundaries.
+- Corrected timestamp and timezone handling, CJK retrieval tokenization, and English word-boundary matching.
+- Included the review regression directory in `npm test`, and therefore in `npm run check`, while retaining existing test entries.
+- Aligned the lockfile's top-level and root-package versions with the current `0.7.5-alpha.18` source version.
+- Corrected source installation, build, package-entry, and SDK documentation paths after moving the TypeScript package to the repository root.
+- Clarified trusted multi-user identifiers, the non-ACL role of `scope`, and the boundary between `forget()` and immutable archival evidence.
+
 ## 0.7.5-alpha.17
 
 - Kept complete family-relation statements in bounded evidence excerpts for aggregate kinship questions.

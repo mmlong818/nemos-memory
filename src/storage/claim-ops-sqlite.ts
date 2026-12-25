@@ -9,6 +9,11 @@ import type {
 } from "../types.js";
 import { nowIso } from "../utils/id.js";
 import { rowToMemory, type RowMemory } from "./row-mapper.js";
+import type {
+  IdentityMemoryStateChange,
+  IdentityMemoryStateChangeInput,
+  StorageNamespace,
+} from "./types.js";
 
 export function listClaimEntries(
   db: Database.Database,
@@ -17,7 +22,7 @@ export function listClaimEntries(
   spaceId: string,
   claimKey: string,
 ): ClaimIndexEntry[] {
-  const canonical = resolveCanonicalClaimKey(db, claimKey);
+  const canonical = resolveCanonicalClaimKey(db, claimKey, { tenantId, userId });
   return db.prepare(`SELECT * FROM nemos_claim_index
     WHERE tenant_id=? AND user_id=? AND space_id=? AND claim_key=?
     ORDER BY event_seq, memory_id`).all(tenantId, userId, spaceId, canonical) as ClaimIndexEntry[];
@@ -44,9 +49,14 @@ export function updateMemoryBeliefState(
   opts: { invalidAt?: string; expiredAt?: string; correctedBy?: string; supersedes?: string } = {},
 ): void {
   if (layer === "archival") return;
-  const row = db.prepare(`SELECT corrected_by_json FROM ${layer}
-    WHERE id=? AND tenant_id=? AND user_id=?`).get(id, tenantId, userId) as { corrected_by_json: string | null } | undefined;
+  const row = db.prepare(`SELECT corrected_by_json,belief_state FROM ${layer}
+    WHERE id=? AND tenant_id=? AND user_id=?`).get(id, tenantId, userId) as {
+      corrected_by_json: string | null;
+      belief_state: BeliefState | null;
+    } | undefined;
   if (!row) return;
+  const previousState = row.belief_state ?? "active";
+  const changedState = state ?? "active";
   let correctedBy: string[] = [];
   try {
     const parsed = row.corrected_by_json ? JSON.parse(row.corrected_by_json) : [];
@@ -70,6 +80,13 @@ export function updateMemoryBeliefState(
     );
   db.prepare(`UPDATE nemos_claim_index SET status=?,updated_at=?
     WHERE tenant_id=? AND user_id=? AND memory_id=?`).run(state ?? "active", nowIso(), tenantId, userId, id);
+  if (previousState !== changedState) {
+    db.prepare(`INSERT INTO nemos_memory_state_history
+      (tenant_id,user_id,layer,memory_id,previous_state,changed_state,changed_at)
+      VALUES (?,?,?,?,?,?,?)`).run(
+        tenantId, userId, layer, id, previousState, changedState, nowIso(),
+      );
+  }
 }
 
 export function addMemorySourceEvent(
@@ -129,24 +146,63 @@ export function recordClaimKeyAlias(
   canonicalClaimKey: string,
   operationId: string,
   createdAt: string,
+  namespace?: StorageNamespace,
 ): void {
-  db.prepare(`INSERT INTO nemos_claim_key_aliases(old_claim_key,canonical_claim_key,operation_id,created_at)
-    VALUES (?,?,?,?) ON CONFLICT(old_claim_key) DO UPDATE SET
-      canonical_claim_key=excluded.canonical_claim_key,operation_id=excluded.operation_id,created_at=excluded.created_at`).run(
-        oldClaimKey, canonicalClaimKey, operationId, createdAt,
+  const operationOwner = db.prepare(`SELECT tenant_id,user_id FROM nemos_memory_operations WHERE id=?`).get(
+    operationId,
+  ) as { tenant_id: string; user_id: string } | undefined;
+  if (operationOwner && namespace) {
+    const userMismatch = namespace.userId !== undefined && namespace.userId !== operationOwner.user_id;
+    if (namespace.tenantId !== operationOwner.tenant_id || userMismatch) {
+      throw new Error(`[nemos] claim alias namespace does not match operation owner: ${operationId}`);
+    }
+  }
+  const tenantId = operationOwner?.tenant_id ?? namespace?.tenantId ?? null;
+  const userId = operationOwner?.user_id ?? namespace?.userId ?? null;
+  db.prepare(`INSERT INTO nemos_claim_key_aliases
+    (tenant_id,user_id,old_claim_key,canonical_claim_key,operation_id,created_at)
+    VALUES (?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
+      canonical_claim_key=excluded.canonical_claim_key,
+      operation_id=excluded.operation_id,
+      created_at=excluded.created_at`).run(
+        tenantId, userId, oldClaimKey, canonicalClaimKey, operationId, createdAt,
       );
 }
 
-export function resolveCanonicalClaimKey(db: Database.Database, claimKey: string): string {
+export function resolveCanonicalClaimKey(
+  db: Database.Database,
+  claimKey: string,
+  namespace?: StorageNamespace,
+): string {
   let current = claimKey;
   const visited = new Set<string>();
   while (!visited.has(current)) {
     visited.add(current);
-    const row = db.prepare(`SELECT canonical_claim_key FROM nemos_claim_key_aliases WHERE old_claim_key=?`).get(current) as { canonical_claim_key: string } | undefined;
+    const row = namespace?.userId !== undefined
+      ? db.prepare(`SELECT canonical_claim_key FROM nemos_claim_key_aliases
+          WHERE tenant_id=? AND user_id=? AND old_claim_key=?`).get(
+            namespace.tenantId, namespace.userId, current,
+          ) as { canonical_claim_key: string } | undefined
+      : namespace
+        ? resolveUnambiguousAlias(db, current, "tenant_id=?", [namespace.tenantId])
+        : resolveUnambiguousAlias(db, current, "1=1", []);
     if (!row) break;
     current = row.canonical_claim_key;
   }
   return current;
+}
+
+function resolveUnambiguousAlias(
+  db: Database.Database,
+  claimKey: string,
+  namespaceSql: string,
+  namespaceParams: string[],
+): { canonical_claim_key: string } | undefined {
+  const rows = db.prepare(`SELECT DISTINCT canonical_claim_key
+    FROM nemos_claim_key_aliases
+    WHERE ${namespaceSql} AND old_claim_key=?
+    LIMIT 2`).all(...namespaceParams, claimKey) as Array<{ canonical_claim_key: string }>;
+  return rows.length === 1 ? rows[0] : undefined;
 }
 export function insertMemoryOperation(db: Database.Database, operation: MemoryOperation): void {
   db.prepare(`INSERT OR IGNORE INTO nemos_memory_operations
@@ -251,4 +307,79 @@ export function getIdentityOperation(
     reverses_operation_id: row.reverses_operation_id ? String(row.reverses_operation_id) : undefined,
     created_at: String(row.created_at),
   };
+}
+
+export function recordIdentityMemoryStateChange(
+  db: Database.Database,
+  change: IdentityMemoryStateChangeInput,
+): void {
+  const history = db.prepare(`SELECT MAX(seq) AS seq FROM nemos_memory_state_history
+    WHERE tenant_id=? AND user_id=? AND layer=? AND memory_id=? AND changed_state=?`).get(
+      change.tenantId,
+      change.userId,
+      change.layer,
+      change.memoryId,
+      change.changedState,
+    ) as { seq: number | null };
+  db.prepare(`INSERT INTO nemos_identity_memory_state_changes
+    (tenant_id,user_id,operation_id,layer,memory_id,previous_state,changed_state,changed_at,history_seq)
+    VALUES (?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(tenant_id,user_id,operation_id,layer,memory_id) DO UPDATE SET
+      previous_state=excluded.previous_state,
+      changed_state=excluded.changed_state,
+      changed_at=excluded.changed_at,
+      history_seq=excluded.history_seq`).run(
+        change.tenantId,
+        change.userId,
+        change.operationId,
+        change.layer,
+        change.memoryId,
+        change.previousState,
+        change.changedState,
+        change.changedAt,
+        history.seq ?? 0,
+      );
+}
+
+export function listIdentityMemoryStateChanges(
+  db: Database.Database,
+  tenantId: string,
+  userId: string,
+  operationId: string,
+): IdentityMemoryStateChange[] {
+  const rows = db.prepare(`SELECT change.*,
+      EXISTS(
+        SELECT 1 FROM nemos_memory_state_history history
+        WHERE history.tenant_id=change.tenant_id
+          AND history.user_id=change.user_id
+          AND history.layer=change.layer
+          AND history.memory_id=change.memory_id
+          AND history.seq>change.history_seq
+      ) AS superseded
+    FROM nemos_identity_memory_state_changes change
+    WHERE change.tenant_id=? AND change.user_id=? AND change.operation_id=?
+    ORDER BY change.history_seq,change.layer,change.memory_id`).all(
+      tenantId, userId, operationId,
+    ) as Array<{
+      operation_id: string;
+      tenant_id: string;
+      user_id: string;
+      layer: Layer;
+      memory_id: string;
+      previous_state: BeliefState;
+      changed_state: BeliefState;
+      changed_at: string;
+      superseded: number;
+    }>;
+  return rows.map((row) => ({
+    operationId: row.operation_id,
+    tenantId: row.tenant_id,
+    userId: row.user_id,
+    layer: row.layer,
+    memoryId: row.memory_id,
+    previousState: row.previous_state,
+    changedState: row.changed_state,
+    changedAt: row.changed_at,
+    superseded: row.superseded !== 0,
+  }));
 }

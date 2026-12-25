@@ -3,9 +3,9 @@
 //
 // 公开类，调用方通过 mem.forUser(userId) 拿到实例。
 
-import { analyze, buildDerived } from "./analyzer.js";
+import { analyze } from "./analyzer.js";
 import { ClaimService } from "./claim-service.js";
-import { inferControlledAssertions } from "./claims.js";
+import { enrichIngestionDerived } from "./ingestion-enrichment.js";
 import { RecallService, RecallTraceStore } from "./recall.js";
 import { resolveScenario } from "./prompts.js";
 import { DEFAULT_PERSPECTIVES } from "./perspectives.js";
@@ -156,40 +156,16 @@ export class UserMemory {
       this.lifecycle.markFailure(archival.id, "extract", error);
       throw error;
     }
-    const deterministicAllowed =
-      !profile?.exclude?.layers?.includes("personal_semantic") &&
-      (profile?.utteranceMode === undefined || profile.utteranceMode === "literal");
-    const deterministic = deterministicAllowed
-      ? inferControlledAssertions(trimmed).map((candidate) => buildDerived({
-          layer: "personal_semantic",
-          content: trimmed,
-          type: "user",
-          source: {
-            authoritative: false,
-            origin: "deterministic-controlled-claim",
-            chain_depth: 1,
-            extractor: "deterministic_normalizer",
-          },
-          subject: candidate.subject,
-          predicate: candidate.predicate,
-          object: candidate.object,
-          context_dimensions: candidate.contextDimensions,
-          utterance_mode: candidate.utteranceMode,
-          specificity: candidate.specificity,
-          trust_tier: candidate.trustTier,
-          event_at: options.contentDate,
-          valid_from: options.contentDate,
-        }, scope, options.originAgent, archival.id, 1, profile))
-      : [];
-    const extracted = [
-      ...deterministic,
-      ...analyzed.derived.map((memory) => ({
-        ...memory,
-        archival_ref: archival.id,
-        generation: 1,
-        event_at: memory.event_at ?? options.contentDate,
-      })),
-    ].map((memory) => inheritSourceIdentity(memory, archival.source));
+    const extracted = enrichIngestionDerived({
+      content: trimmed,
+      analyzedDerived: analyzed.derived,
+      scope,
+      originAgent: options.originAgent,
+      archivalId: archival.id,
+      archivalSource: archival.source,
+      contentDate: options.contentDate,
+      profile,
+    });
     this.lifecycle.recordExtraction(archival.id, extracted);
     let persisted: Memory[];
     let hasConflict: boolean;
@@ -239,7 +215,7 @@ export class UserMemory {
     const info = this.worker.getStatus(handleId);
     if (!info) return null;
     // 验证归属（防止跨 user 读）
-    const row = this.storage.getQueueRow(handleId);
+    const row = this.storage.getQueueRow(handleId, { tenantId: this.tenantId, userId: this.userId });
     if (!row) return null;
     if (row.tenant_id !== this.tenantId || row.user_id !== this.userId) return null;
     return info;
@@ -812,7 +788,7 @@ export class UserMemory {
    * 仅当 features.decay.enabled=true 时才会真正扫描；否则返回 {0, 0}。
    */
   async runDecayScan(nowMs?: number): Promise<{ scanned: number; cooled: number }> {
-    return this.worker.runDecayScanNow(nowMs);
+    return this.worker.runDecayScanNow(nowMs, { tenantId: this.tenantId, userId: this.userId });
   }
 
   /** v0.4：列当前 user 名下所有 cold 记录（archival 永不 cold）。 */
@@ -897,15 +873,4 @@ export class UserMemory {
       generation: 1,
     };
   }
-}
-
-function inheritSourceIdentity(memory: Memory, source: MemorySource): Memory {
-  memory.source = {
-    ...memory.source,
-    speaker_id: source.speaker_id,
-    subject_id: source.subject_id,
-    conversation_id: source.conversation_id,
-    source_message_id: source.source_message_id,
-  };
-  return memory;
 }

@@ -4,6 +4,7 @@
 
 import type {
   ClaimIndexEntry,
+  BeliefState,
   Domain,
   DomainAffinity,
   EventMetadata,
@@ -69,6 +70,12 @@ export interface IngestQueueRow {
   next_attempt_at: string;
 }
 
+/** Optional storage-operation boundary. Omit only for explicit admin-wide maintenance. */
+export interface StorageNamespace {
+  tenantId: string;
+  userId?: string;
+}
+
 export interface SearchFilter {
   /** v0.2：是否包含 sensitive 记录；默认 false。 */
   includeSensitive?: boolean;
@@ -100,6 +107,22 @@ export interface DecayCandidate {
   archival_protected: number;
   /** decay 扫描游标：上次被 decay 检查的时刻；null = 从未检查（优先入选）。 */
   last_decay_at?: string | null;
+}
+
+export interface IdentityMemoryStateChangeInput {
+  operationId: string;
+  tenantId: string;
+  userId: string;
+  layer: Layer;
+  memoryId: string;
+  previousState: BeliefState;
+  changedState: BeliefState;
+  changedAt: string;
+}
+
+export interface IdentityMemoryStateChange extends IdentityMemoryStateChangeInput {
+  /** True when a later state mutation exists for this memory. */
+  superseded: boolean;
 }
 
 export interface Storage {
@@ -189,8 +212,15 @@ export interface Storage {
   ): void;
   addMemorySourceEvent(tenantId: string, userId: string, layer: Layer, id: string, sourceEventId: string): void;
   rekeyMemoryClaim(tenantId: string, userId: string, layer: Layer, id: string, claimKey: string): void;
-  recordClaimKeyAlias(oldClaimKey: string, canonicalClaimKey: string, operationId: string, createdAt: string): void;
-  resolveCanonicalClaimKey(claimKey: string): string;
+  recordClaimKeyAlias(
+    oldClaimKey: string,
+    canonicalClaimKey: string,
+    operationId: string,
+    createdAt: string,
+    namespace?: StorageNamespace,
+  ): void;
+  /** User paths must pass tenant+user. Unscoped admin lookup resolves only one unambiguous mapping. */
+  resolveCanonicalClaimKey(claimKey: string, namespace?: StorageNamespace): string;
   insertMemoryOperation(operation: MemoryOperation): void;
   listMemoryOperations(tenantId: string, userId: string, claimKey?: string): MemoryOperation[];
   insertProvenanceEdge(edge: ProvenanceEdge): void;
@@ -199,6 +229,12 @@ export interface Storage {
   resolveCanonicalSubject(tenantId: string, userId: string, spaceId: string, subjectId: string): string;
   applyIdentityOperation(operation: IdentityOperation): void;
   getIdentityOperation(tenantId: string, userId: string, operationId: string): IdentityOperation | null;
+  recordIdentityMemoryStateChange(change: IdentityMemoryStateChangeInput): void;
+  listIdentityMemoryStateChanges(
+    tenantId: string,
+    userId: string,
+    operationId: string,
+  ): IdentityMemoryStateChange[];
   // v0.3 新增 ----------------------------------------------------------------
   /** 更新 memory.entities（worker 抽完写回）。 */
   updateEntities(
@@ -226,9 +262,11 @@ export interface Storage {
 
   // 队列
   enqueueIngest(row: Omit<IngestQueueRow, "updated_at" | "completed_at" | "derived_count" | "next_attempt_at">): IngestQueueRow;
-  getQueueRow(id: string): IngestQueueRow | null;
+  /** namespace omitted = explicit admin-wide lookup. */
+  getQueueRow(id: string, namespace?: StorageNamespace): IngestQueueRow | null;
   /** 原子认领下一个 status='queued' 的任务（按 created_at 升序）：返回前已标为 analyzing。 */
-  takeNextQueued(nowIso?: string): IngestQueueRow | null;
+  /** namespace omitted = explicit admin-wide claim. Instance workers must pass tenantId. */
+  takeNextQueued(nowIso?: string, namespace?: StorageNamespace): IngestQueueRow | null;
   updateQueueStatus(
     id: string,
     patch: {
@@ -239,9 +277,10 @@ export interface Storage {
       derived_count?: number | null;
       next_attempt_at?: string;
     },
+    namespace?: StorageNamespace,
   ): void;
   /** 启动时把 'analyzing' 重置为 'queued'（崩溃恢复）。leaseMs>0 时仅重置 updated_at 早于租约窗口的行（多实例共库）。 */
-  resetStaleAnalyzing(leaseMs?: number): number;
+  resetStaleAnalyzing(leaseMs?: number, namespace?: StorageNamespace): number;
   listPendingByUser(
     tenantId: string,
     userId: string,
@@ -260,7 +299,8 @@ export interface Storage {
     nextStability: number,
   ): void;
   /** 列 decay-scan 用候选（跳过 archival_protected=1；按 last_accessed 升序）。 */
-  listDecayCandidates(limit?: number): DecayCandidate[];
+  /** namespace omitted = explicit admin-wide maintenance scan. */
+  listDecayCandidates(limit?: number, namespace?: StorageNamespace): DecayCandidate[];
   /** 标 cold（含 cold_at）；仅非 archival_protected 才写入。 */
   markCold(
     tenantId: string,

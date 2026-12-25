@@ -5,7 +5,7 @@
 import type Database from "better-sqlite3";
 import { LAYERS, type Layer, type Memory } from "../types.js";
 import { rowToMemory, type RowMemory } from "./row-mapper.js";
-import type { DecayCandidate } from "./types.js";
+import type { DecayCandidate, StorageNamespace } from "./types.js";
 
 export function touchAccess(
   db: Database.Database,
@@ -26,8 +26,22 @@ export function touchAccess(
   ).run(now, nextStability, id, tenantId, userId);
 }
 
-export function listDecayCandidates(db: Database.Database, limit = 500): DecayCandidate[] {
+export function listDecayCandidates(
+  db: Database.Database,
+  limit = 500,
+  namespace?: StorageNamespace,
+): DecayCandidate[] {
   const out: DecayCandidate[] = [];
+  const namespaceSql = namespace
+    ? namespace.userId === undefined
+      ? " AND tenant_id = ?"
+      : " AND tenant_id = ? AND user_id = ?"
+    : "";
+  const namespaceParams = namespace
+    ? namespace.userId === undefined
+      ? [namespace.tenantId]
+      : [namespace.tenantId, namespace.userId]
+    : [];
   for (const layer of LAYERS) {
     if (layer === "archival") continue;
     // 游标：按 last_decay_at 升序（SQLite 中 NULL 排最前 = 从未检查的优先）。
@@ -39,11 +53,11 @@ export function listDecayCandidates(db: Database.Database, limit = 500): DecayCa
         `SELECT id, layer, tenant_id, user_id, last_accessed, access_count,
                 stability, sensitive, cold, cold_at, archival_protected, last_decay_at
            FROM ${layer}
-          WHERE archival_protected = 0
+          WHERE archival_protected = 0${namespaceSql}
           ORDER BY last_decay_at ASC, last_accessed ASC
           LIMIT ?`,
       )
-      .all(limit) as DecayCandidate[];
+      .all(...namespaceParams, limit) as DecayCandidate[];
     for (const r of rows) out.push(r);
   }
   return out;

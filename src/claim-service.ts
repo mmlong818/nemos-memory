@@ -97,10 +97,11 @@ export class ClaimService {
 
   async resolveDispute(claimKey: string, winnerMemoryId: string): Promise<MemoryOperation> {
     const { storage, tenantId, userId } = this.options;
-    const canonicalClaimKey = storage.resolveCanonicalClaimKey(claimKey);
+    const namespace = { tenantId, userId };
+    const canonicalClaimKey = storage.resolveCanonicalClaimKey(claimKey, namespace);
     const winner = storage.findById(tenantId, userId, winnerMemoryId);
     const winnerClaimKey = winner?.claim_key
-      ? storage.resolveCanonicalClaimKey(winner.claim_key)
+      ? storage.resolveCanonicalClaimKey(winner.claim_key, namespace)
       : undefined;
     if (!winner || winnerClaimKey !== canonicalClaimKey || winner.object_json === undefined) {
       throw new Error("[nemos] dispute winner is not a member of the claim");
@@ -137,7 +138,7 @@ export class ClaimService {
     };
     storage.transaction(() => {
       for (const entry of entries) storage.rekeyMemoryClaim(tenantId, userId, entry.layer, entry.memory_id, nextKey);
-      storage.recordClaimKeyAlias(oldKey, nextKey, operation.id, operation.created_at);
+      storage.recordClaimKeyAlias(oldKey, nextKey, operation.id, operation.created_at, { tenantId, userId });
       storage.insertMemoryOperation(operation);
       const combined = storage.listClaimEntries(tenantId, userId, entries[0]!.space_id, nextKey);
       const active = combined.filter((entry) => entry.status === "active" || entry.status === "disputed");
@@ -158,7 +159,7 @@ export class ClaimService {
     };
     storage.transaction(() => {
       storage.applyIdentityOperation(operation);
-      this.rekeyIdentityMemories(scope, ids, canonicalSubjectId.trim());
+      this.rekeyIdentityMemories(operation);
     });
     return operation;
   }
@@ -174,26 +175,26 @@ export class ClaimService {
     };
     storage.transaction(() => {
       storage.applyIdentityOperation(operation);
-      const restored = new Map<string, Memory[]>();
+      const mergeChanges = new Map(
+        storage.listIdentityMemoryStateChanges(tenantId, userId, merged.id)
+          .map((item) => [item.memoryId, item]),
+      );
       for (const memory of storage.listAll(tenantId, userId)) {
         if (memory.scope !== merged.space_id || !memory.subject_id || !memory.predicate || !memory.claim_key) continue;
         if (!merged.subject_ids.includes(memory.subject_id)) continue;
         const claimKey = makeClaimKey(memory.subject_id, memory.predicate, memory.context_dimensions ?? {});
         storage.rekeyMemoryClaim(tenantId, userId, memory.layer, memory.id, claimKey);
-        memory.claim_key = claimKey;
-        restored.set(claimKey, [...(restored.get(claimKey) ?? []), memory]);
-      }
-      for (const group of restored.values()) {
-        if (group.length !== 1) continue;
-        const memory = group[0]!;
-        storage.updateMemoryBeliefState(tenantId, userId, memory.layer, memory.id, "active");
+        const change = mergeChanges.get(memory.id);
+        if (change?.superseded || (memory.belief_state ?? "active") !== change?.changedState) continue;
+        storage.updateMemoryBeliefState(tenantId, userId, memory.layer, memory.id, change.previousState);
       }
     });
     return operation;
   }
 
-  private rekeyIdentityMemories(scope: string, subjectIds: string[], canonicalSubjectId: string): void {
+  private rekeyIdentityMemories(operation: IdentityOperation): void {
     const { storage, tenantId, userId } = this.options;
+    const { space_id: scope, subject_ids: subjectIds, canonical_subject_id: canonicalSubjectId } = operation;
     const affected: Memory[] = [];
     for (const memory of storage.listAll(tenantId, userId)) {
       if (memory.scope !== scope || !memory.subject_id || !memory.predicate || !memory.claim_key) continue;
@@ -208,7 +209,20 @@ export class ClaimService {
     for (const group of groups.values()) {
       const hashes = new Set(group.filter((item) => !item.belief_state || item.belief_state === "active").map((item) => item.canonical_object_hash));
       if (hashes.size < 2) continue;
-      for (const memory of group) storage.updateMemoryBeliefState(tenantId, userId, memory.layer, memory.id, "disputed");
+      for (const memory of group) {
+        if (memory.belief_state && memory.belief_state !== "active") continue;
+        storage.updateMemoryBeliefState(tenantId, userId, memory.layer, memory.id, "disputed");
+        storage.recordIdentityMemoryStateChange({
+          operationId: operation.id,
+          tenantId,
+          userId,
+          layer: memory.layer,
+          memoryId: memory.id,
+          previousState: "active",
+          changedState: "disputed",
+          changedAt: nowIso(),
+        });
+      }
     }
   }
 }

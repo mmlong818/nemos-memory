@@ -457,6 +457,22 @@ export function applyMigrations(db: Database.Database): void {
       canonical_subject_id TEXT NOT NULL, reverses_operation_id TEXT,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS nemos_memory_state_history (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+      layer TEXT NOT NULL, memory_id TEXT NOT NULL,
+      previous_state TEXT NOT NULL, changed_state TEXT NOT NULL,
+      changed_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_memory_state_history_record
+      ON nemos_memory_state_history(tenant_id,user_id,layer,memory_id,seq);
+    CREATE TABLE IF NOT EXISTS nemos_identity_memory_state_changes (
+      tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+      operation_id TEXT NOT NULL, layer TEXT NOT NULL, memory_id TEXT NOT NULL,
+      previous_state TEXT NOT NULL, changed_state TEXT NOT NULL,
+      changed_at TEXT NOT NULL, history_seq INTEGER NOT NULL,
+      PRIMARY KEY (tenant_id,user_id,operation_id,layer,memory_id)
+    );
     CREATE TABLE IF NOT EXISTS nemos_predicates (
       id TEXT PRIMARY KEY, definition_json TEXT NOT NULL, updated_at TEXT NOT NULL
     );
@@ -464,10 +480,12 @@ export function applyMigrations(db: Database.Database): void {
       alias TEXT PRIMARY KEY, predicate_id TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS nemos_claim_key_aliases (
-      old_claim_key TEXT PRIMARY KEY, canonical_claim_key TEXT NOT NULL,
+      tenant_id TEXT, user_id TEXT,
+      old_claim_key TEXT NOT NULL, canonical_claim_key TEXT NOT NULL,
       operation_id TEXT NOT NULL, created_at TEXT NOT NULL
     );
   `);
+  migrateClaimKeyAliases(db);
   const predicateUpsert = db.prepare(`INSERT INTO nemos_predicates(id,definition_json,updated_at)
     VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET definition_json=excluded.definition_json,updated_at=excluded.updated_at`);
   const aliasUpsert = db.prepare(`INSERT INTO nemos_predicate_aliases(alias,predicate_id)
@@ -524,6 +542,48 @@ export function applyMigrations(db: Database.Database): void {
   `);
 
   applyV05Migrations(db);
+}
+
+/**
+ * The original alias table keyed only by old_claim_key. Rebuild it with nullable owner
+ * columns, deriving ownership solely from the operation that created each alias. Orphans
+ * remain NULL/NULL for audit but user-scoped resolution never consumes them.
+ */
+function migrateClaimKeyAliases(db: Database.Database): void {
+  const columns = new Set(
+    (db.prepare(`PRAGMA table_info(nemos_claim_key_aliases)`).all() as Array<{ name: string }>)
+      .map((row) => row.name),
+  );
+  if (!columns.has("tenant_id") || !columns.has("user_id")) {
+    db.transaction(() => {
+      db.exec(`
+        DROP TABLE IF EXISTS nemos_claim_key_aliases_next;
+        CREATE TABLE nemos_claim_key_aliases_next (
+          tenant_id TEXT, user_id TEXT,
+          old_claim_key TEXT NOT NULL, canonical_claim_key TEXT NOT NULL,
+          operation_id TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        INSERT INTO nemos_claim_key_aliases_next
+          (tenant_id,user_id,old_claim_key,canonical_claim_key,operation_id,created_at)
+        SELECT operation.tenant_id, operation.user_id,
+               alias.old_claim_key, alias.canonical_claim_key,
+               alias.operation_id, alias.created_at
+          FROM nemos_claim_key_aliases alias
+          LEFT JOIN nemos_memory_operations operation
+            ON operation.id = alias.operation_id;
+        DROP TABLE nemos_claim_key_aliases;
+        ALTER TABLE nemos_claim_key_aliases_next RENAME TO nemos_claim_key_aliases;
+      `);
+    })();
+  }
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_claim_alias_namespace_key
+      ON nemos_claim_key_aliases(
+        COALESCE(tenant_id, ''), COALESCE(user_id, ''), old_claim_key
+      );
+    CREATE INDEX IF NOT EXISTS idx_claim_alias_operation
+      ON nemos_claim_key_aliases(operation_id);
+  `);
 }
 
 /**

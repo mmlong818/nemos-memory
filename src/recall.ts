@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { getPredicate, inferPersonalBestActivity, makeClaimKey } from "./claims.js";
+import { memorySearchTokens } from "./memory-text.js";
+import { canonicalMemoryTimestamp, parseMemoryTimestamp } from "./memory-time.js";
 import type { Storage } from "./storage.js";
 import { RECALL_ALGORITHM_VERSION } from "./types.js";
 import { hasDurableSalience } from "./salience.js";
@@ -149,7 +151,7 @@ export class RecallService {
         this.options.storage.searchFts(
           this.options.tenantId,
           this.options.userId,
-          plan.query,
+          lexicalSearchQuery(plan.query),
           plan.layers,
           scope,
           plan.max_candidates_per_channel,
@@ -199,6 +201,13 @@ export class RecallService {
     const accepted = channels.map((channel) => ({
       ...channel,
       memories: channel.memories.filter((memory) => {
+        if (
+          channel.channel === "fts"
+          && !hasSufficientCjkLexicalMatch(memory, plan.query, plan.predicates.length > 0)
+        ) {
+          rejected.push({ memory_id: memory.id, reason: "lexical_mismatch" });
+          return false;
+        }
         const reason = admissionFailure(memory, plan, recallOptions);
         if (reason) rejected.push({ memory_id: memory.id, reason });
         return reason === null;
@@ -287,7 +296,10 @@ export class RecallService {
       : Object.keys(this.options.storage.stats(this.options.tenantId, this.options.userId).by_scope);
     for (const scope of scopes) {
       for (const rawKey of plan.claim_keys) {
-        const claimKey = this.options.storage.resolveCanonicalClaimKey(rawKey);
+        const claimKey = this.options.storage.resolveCanonicalClaimKey(rawKey, {
+          tenantId: this.options.tenantId,
+          userId: this.options.userId,
+        });
         for (const entry of this.options.storage.listClaimEntries(
           this.options.tenantId,
           this.options.userId,
@@ -574,7 +586,8 @@ function inferPredicates(query: string): string[] {
   if (/名字|姓名|叫什么|name/i.test(query)) values.push("identity.name");
   if (/称呼|怎么叫|address me/i.test(query)) values.push("identity.preferred_address");
   const workplaceIntent = /办公|办公室|工作地点|where.{0,80}work|office location|workplace/i.test(query);
-  if (!workplaceIntent && /住|居住|现居|城市|哪里|哪儿|residen|live/i.test(query)) values.push("residence.current");
+  const residenceIntent = /住|居住|现居|城市|哪里|哪儿|\bresiden(?:ce|tial)\b|\bwhere\s+(?:do|does|are)\s+(?:i|you|we|the user)\s+(?:(?:currently|now)\s+)?liv(?:e|ing)\b|\b(?:i|you|we|the user)\s+(?:am\s+|are\s+)?liv(?:e|es|ed|ing)\s+(?:in|at)\b|\b(?:i|we|the user)\s+(?:moved|relocated)\s+to\b/i.test(query);
+  if (!workplaceIntent && residenceIntent) values.push("residence.current");
   if (workplaceIntent) values.push("workplace.location");
   if (/公司|单位|就职|工作在哪|employ|company/i.test(query)) values.push("employment.organization");
   if (/职位|岗位|职业|role|job title/i.test(query)) values.push("employment.role");
@@ -617,8 +630,10 @@ function inferEntityTerms(query: string): string[] {
 }
 
 function inferTimeRange(query: string, nowValue?: string): RecallTimeRange | undefined {
-  const now = nowValue ? new Date(nowValue) : new Date();
-  if (Number.isNaN(now.getTime())) return undefined;
+  const nowTimestamp = parseMemoryTimestamp(nowValue ?? new Date());
+  if (nowTimestamp === null) return undefined;
+  const now = new Date(nowTimestamp);
+  const offsetMinutes = explicitUtcOffsetMinutes(nowValue);
   const exactDate = query.match(/(20\d{2})[-年/.](\d{1,2})[-月/.](\d{1,2})日?/);
   if (exactDate) {
     const from = new Date(Date.UTC(Number(exactDate[1]), Number(exactDate[2]) - 1, Number(exactDate[3])));
@@ -659,24 +674,24 @@ function inferTimeRange(query: string, nowValue?: string): RecallTimeRange | und
     const days = quantity * (/^week/i.test(relativeOffset[2]!) ? 7 : 1);
     const toleranceDays = /^week/i.test(relativeOffset[2]!) ? 3 : 0;
     const target = new Date(now.getTime() - days * 86400000);
-    const from = dayRange(new Date(target.getTime() - toleranceDays * 86400000)).from;
-    const to = dayRange(new Date(target.getTime() + toleranceDays * 86400000)).to;
+    const from = dayRange(new Date(target.getTime() - toleranceDays * 86400000), offsetMinutes).from;
+    const to = dayRange(new Date(target.getTime() + toleranceDays * 86400000), offsetMinutes).to;
     return { from, to };
   }
   if (/\blast Friday\b/i.test(query)) {
     const daysSinceFriday = ((now.getUTCDay() - 5 + 7) % 7) || 7;
-    return dayRange(new Date(now.getTime() - daysSinceFriday * 86400000));
+    return dayRange(new Date(now.getTime() - daysSinceFriday * 86400000), offsetMinutes);
   }
   if (/\b(?:last|past) weekend\b/i.test(query)) {
     const daysSinceSunday = ((now.getUTCDay() + 7) % 7) || 7;
     const sunday = new Date(now.getTime() - daysSinceSunday * 86400000);
     return {
-      from: dayRange(new Date(sunday.getTime() - 86400000)).from,
-      to: dayRange(sunday).to,
+      from: dayRange(new Date(sunday.getTime() - 86400000), offsetMinutes).from,
+      to: dayRange(sunday, offsetMinutes).to,
     };
   }
-  if (/今天|today/i.test(query)) return dayRange(now);
-  if (/昨天|yesterday/i.test(query)) return dayRange(new Date(now.getTime() - 24 * 60 * 60 * 1000));
+  if (/今天|today/i.test(query)) return dayRange(now, offsetMinutes);
+  if (/昨天|yesterday/i.test(query)) return dayRange(new Date(now.getTime() - 24 * 60 * 60 * 1000), offsetMinutes);
   if (/上个月|last month/i.test(query)) {
     const year = now.getUTCMonth() === 0 ? now.getUTCFullYear() - 1 : now.getUTCFullYear();
     const month = now.getUTCMonth() === 0 ? 11 : now.getUTCMonth() - 1;
@@ -700,9 +715,19 @@ function parseRelativeQuantity(value: string): number {
   return ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
     .indexOf(value.toLowerCase()) + 1;
 }
-function dayRange(value: Date): RecallTimeRange {
-  const from = new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate()));
+function dayRange(value: Date, offsetMinutes = 0): RecallTimeRange {
+  const shifted = new Date(value.getTime() + offsetMinutes * 60_000);
+  const localMidnight = Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate());
+  const from = new Date(localMidnight - offsetMinutes * 60_000);
   return { from: from.toISOString(), to: new Date(from.getTime() + 86400000 - 1).toISOString() };
+}
+
+function explicitUtcOffsetMinutes(value?: string): number {
+  if (!value || /z$/i.test(value.trim())) return 0;
+  const match = value.trim().match(/([+-])(\d{2}):?(\d{2})$/);
+  if (!match) return 0;
+  const minutes = Number(match[2]) * 60 + Number(match[3]);
+  return match[1] === "-" ? -minutes : minutes;
 }
 
 function normalizeTimeRange(range?: RecallTimeRange): RecallTimeRange | undefined {
@@ -710,8 +735,7 @@ function normalizeTimeRange(range?: RecallTimeRange): RecallTimeRange | undefine
   const normalize = (value: string | undefined, end: boolean): string | undefined => {
     if (!value) return undefined;
     if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return `${value}T${end ? "23:59:59.999" : "00:00:00.000"}Z`;
-    const parsed = new Date(value);
-    return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
+    return canonicalMemoryTimestamp(value) ?? undefined;
   };
   const from = normalize(range.from, false);
   const to = normalize(range.to, true);
@@ -720,9 +744,9 @@ function normalizeTimeRange(range?: RecallTimeRange): RecallTimeRange | undefine
 
 function isPastTimeRange(range: RecallTimeRange | undefined, nowValue?: string): boolean {
   if (!range) return false;
-  const boundary = Date.parse(range.to ?? range.from ?? "");
-  const now = Date.parse(nowValue ?? new Date().toISOString());
-  return Number.isFinite(boundary) && Number.isFinite(now) && boundary < now;
+  const boundary = parseMemoryTimestamp(range.to ?? range.from);
+  const now = parseMemoryTimestamp(nowValue ?? new Date());
+  return boundary !== null && now !== null && boundary < now;
 }
 function isExplicitSensitiveQuery(query: string): boolean {
   const asksAboutSelf = /我|本人|自己|\bmy\b|\bme\b/i.test(query);
@@ -765,10 +789,15 @@ if (plan.intent === "current_fact" && memory.subject_resolution === "ambiguous")
     if (options.confidenceMin === "medium" && confidence && !["high", "medium"].includes(confidence)) return "confidence_below_medium";
   }
   const timestamp = memory.event_at ?? memory.valid_at ?? memory.created_at;
+  const timestampMs = parseMemoryTimestamp(timestamp);
+  const fromMs = parseMemoryTimestamp(plan.time_range?.from);
+  const toMs = parseMemoryTimestamp(plan.time_range?.to);
   const softRelativeMatch = canUseRelativeTemporalEvidence(memory, plan);
-  if (plan.time_range?.from && timestamp < plan.time_range.from && !softRelativeMatch) return "before_time_range";
-  if (plan.time_range?.to && timestamp > plan.time_range.to && !softRelativeMatch) return "after_time_range";
-  if (plan.intent === "current_fact" && memory.valid_at && memory.valid_at > new Date(options.now ?? Date.now()).toISOString()) {
+  if (timestampMs !== null && fromMs !== null && timestampMs < fromMs && !softRelativeMatch) return "before_time_range";
+  if (timestampMs !== null && toMs !== null && timestampMs > toMs && !softRelativeMatch) return "after_time_range";
+  const validAtMs = parseMemoryTimestamp(memory.valid_at);
+  const nowMs = parseMemoryTimestamp(options.now ?? new Date());
+  if (plan.intent === "current_fact" && validAtMs !== null && nowMs !== null && validAtMs > nowMs) {
     return "not_yet_valid";
   }
   if (/external|web|url/i.test(memory.source.origin) && containsPersistenceInstruction(memory.content)) {
@@ -779,6 +808,9 @@ if (plan.intent === "current_fact" && memory.subject_resolution === "ambiguous")
 
 function evidenceAdmissionFailure(memory: Memory, plan: QueryPlan, options: RecallOptions): string | null {
   if (memory.layer !== "archival" || !memory.source.authoritative) return "not_direct_evidence";
+  if (!hasSufficientCjkLexicalMatch(memory, plan.query, plan.predicates.length > 0)) {
+    return "lexical_mismatch";
+  }
   if (plan.scopes.length > 0 && !plan.scopes.includes(memory.scope)) return "scope_not_visible";
   if (options.sensitiveOnly && !memory.sensitive) return "not_sensitive";
   if (!plan.include_sensitive && memory.sensitive) return "sensitive_not_allowed";
@@ -792,9 +824,12 @@ function evidenceAdmissionFailure(memory: Memory, plan: QueryPlan, options: Reca
     !matchesExplicitQuery(memory, plan)
   ) return "evidence_low_long_term_salience";
   const timestamp = memory.event_at ?? memory.created_at;
+  const timestampMs = parseMemoryTimestamp(timestamp);
+  const fromMs = parseMemoryTimestamp(plan.time_range?.from);
+  const toMs = parseMemoryTimestamp(plan.time_range?.to);
   const softRelativeMatch = canUseRelativeTemporalEvidence(memory, plan);
-  if (plan.time_range?.from && timestamp < plan.time_range.from && !softRelativeMatch) return "before_time_range";
-  if (plan.time_range?.to && timestamp > plan.time_range.to && !softRelativeMatch) return "after_time_range";
+  if (timestampMs !== null && fromMs !== null && timestampMs < fromMs && !softRelativeMatch) return "before_time_range";
+  if (timestampMs !== null && toMs !== null && timestampMs > toMs && !softRelativeMatch) return "after_time_range";
   return null;
 }
 
@@ -817,9 +852,7 @@ function isExplicitlyQueriedEvidence(memory: Memory, plan: QueryPlan): boolean {
 }
 
 function matchesExplicitQuery(memory: Memory, plan: QueryPlan): boolean {
-  const terms = unique(
-    (evidenceLexicalQuery(plan.query).toLowerCase().match(/[a-z0-9_]{3,}|[\p{Script=Han}]{2,}/gu) ?? []),
-  );
+  const terms = memorySearchTokens(evidenceLexicalQuery(plan.query));
   if (terms.length === 0) return false;
   const searchable = (memory.content + " " + JSON.stringify(memory.object_json ?? "")).toLowerCase();
   const matched = terms.filter((term) => searchable.includes(term)).length;
@@ -921,9 +954,9 @@ function memoryRepresentsUser(memory: Memory): boolean {
 }
 
 function isLongTermMemoryEligible(memory: Memory, nowValue?: string): boolean {
-  const eventMs = Date.parse(memory.event_at ?? memory.created_at);
-  const nowMs = Date.parse(nowValue ?? new Date().toISOString());
-  if (!Number.isFinite(eventMs) || !Number.isFinite(nowMs)) return true;
+  const eventMs = parseMemoryTimestamp(memory.event_at ?? memory.created_at);
+  const nowMs = parseMemoryTimestamp(nowValue ?? new Date());
+  if (eventMs === null || nowMs === null) return true;
   const ageDays = (nowMs - eventMs) / 86400000;
   if (ageDays <= 90) return true;
   if (memory.access_count >= 2) return true;
@@ -988,7 +1021,7 @@ function evidenceLexicalQuery(query: string): string {
     "think", "three", "to", "total", "two", "was", "week", "weeks", "were", "what",
     "when", "where", "which", "with", "would", "year", "years", "you", "your",
   ]);
-  const terms = query.match(/[\p{L}\p{N}_]+/gu) ?? [];
+  const terms = memorySearchTokens(query);
   const filtered = unique(
     terms
       .map((term) => normalizeEvidenceTerm(term))
@@ -1003,6 +1036,23 @@ function evidenceLexicalQuery(query: string): string {
   }
   const termsWithSynonyms = unique(expanded);
   return termsWithSynonyms.length > 0 ? termsWithSynonyms.join(" ") : query;
+}
+
+function lexicalSearchQuery(query: string): string {
+  const tokens = memorySearchTokens(query);
+  return tokens.length > 0 ? tokens.join(" ") : query;
+}
+
+function hasSufficientCjkLexicalMatch(memory: Memory, query: string, allowSingleCjk = false): boolean {
+  const queryTokens = memorySearchTokens(query);
+  const cjkTokens = queryTokens.filter((token) => /\p{Script=Han}/u.test(token));
+  if (cjkTokens.length < 2) return true;
+  const memoryTokens = new Set(memorySearchTokens(`${memory.content} ${JSON.stringify(memory.object_json ?? "")}`));
+  const latinTokens = queryTokens.filter((token) => /^[a-z][a-z0-9_]{2,}$/i.test(token));
+  const latinMatches = latinTokens.filter((token) => memoryTokens.has(token)).length;
+  if (latinTokens.length > 0 && latinMatches >= Math.min(2, latinTokens.length)) return true;
+  const matches = cjkTokens.filter((token) => memoryTokens.has(token)).length;
+  return matches >= Math.min(allowSingleCjk ? 1 : 2, cjkTokens.length);
 }
 
 function normalizeEvidenceTerm(term: string): string {
