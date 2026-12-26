@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { analyze } from "./analyzer.js";
 import { ClaimService } from "./claim-service.js";
 import { enrichIngestionDerived } from "./ingestion-enrichment.js";
+import { applyDerivedQualityPolicy } from "./derived-quality.js";
 import { acquireExtractionLease } from "./extraction-lease.js";
 import { RecallService, RecallTraceStore } from "./recall.js";
 import { resolveScenario } from "./prompts.js";
@@ -252,7 +253,7 @@ export class UserMemory {
       throw error;
     }
     extractionLease.assertOwned();
-    const extracted = enrichIngestionDerived({
+    const enriched = enrichIngestionDerived({
       content: trimmed,
       analyzedDerived: analyzed.derived,
       scope,
@@ -263,6 +264,11 @@ export class UserMemory {
       contentDate: effectiveContentDate,
       profile,
     });
+    const extracted = applyDerivedQualityPolicy({
+      archivalContent: trimmed,
+      derived: enriched,
+      archivalId: archival.id,
+    }).derived;
     extractionLease.assertOwned();
     this.lifecycle.recordExtraction(archival.id, extracted);
     let persisted: Memory[];

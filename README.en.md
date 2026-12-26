@@ -8,7 +8,7 @@ Nemos Memory is built for AI assistants, agents, companion applications, and per
 
 It ships as an embedded TypeScript SDK backed by local SQLite. Applications can integrate it without deploying a separate vector database or memory server.
 
-> Current local source version: `0.7.5-alpha.22`. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Building on batched derived-memory processing, alpha.22 runs independent chunks in parallel, merges chunk results in original input order, and resumes from recorded completion boundaries while reusing completed chunks. The package remains `private` and has not been published to the npm registry; these functional statements do not claim that alpha.22 has been released or that it delivers a measured speedup.
+> Current local source version: `0.7.5-alpha.23`. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Alpha.23 applies deterministic derived-memory quality post-processing to synchronous and background ingestion: clear one-time actions and temporary personal states are conservatively moved to episodic, while personal facts clearly supported by assistant text are moved to semantic or procedural and marked as reference content. Structured controlled facts, long content, and multi-role transcripts retain their original layer. Strong-equivalence deduplication merges only same-event records whose normalized content and all remaining metadata match, then unions their source events. The package remains `private`.
 
 `features.extractionConcurrency` defaults to `3` for long-content chunk extraction. A custom model function must support concurrent calls; if it uses shared mutable state internally, set `extractionConcurrency` to `1` to restore serial extraction.
 
@@ -58,7 +58,7 @@ A new fact value does not erase the old record. Nemos Memory retains history and
 
 ## Formal evaluation
 
-`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current `0.7.5-alpha.22` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
+`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current `0.7.5-alpha.23` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
 
 | Product | Overall accuracy | Six-task macro average | Abstention accuracy | End-to-end P50 |
 |---|---:|---:|---:|---:|

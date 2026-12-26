@@ -12,6 +12,7 @@
 
 import { analyze } from "./analyzer.js";
 import { enrichIngestionDerived } from "./ingestion-enrichment.js";
+import { applyDerivedQualityPolicy } from "./derived-quality.js";
 import { acquireExtractionLease } from "./extraction-lease.js";
 import { resolveScenario } from "./prompts.js";
 import { decideDecay, resolveDecayConfig, type DecayConfig } from "./decay.js";
@@ -544,7 +545,7 @@ export class NemosWorker {
       analyzedDerived = result.derived;
     }
     extractionLease.assertOwned();
-    const derived = enrichIngestionDerived({
+    const enriched = enrichIngestionDerived({
       content: row.content,
       analyzedDerived,
       scope: row.scope,
@@ -555,6 +556,11 @@ export class NemosWorker {
       contentDate: row.content_date ?? undefined,
       profile,
     });
+    const derived = applyDerivedQualityPolicy({
+      archivalContent: row.content,
+      derived: enriched,
+      archivalId: row.archival_id,
+    }).derived;
     extractionLease.assertOwned();
     this.deps.lifecycle.recordExtraction(row.archival_id, derived);
     const result = await this.deps.lifecycle.processDerived(row.tenant_id, row.user_id, row.archival_id, derived);

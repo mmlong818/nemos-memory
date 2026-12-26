@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.5-alpha.23
+
+- Applied deterministic derived-memory quality post-processing after enrichment in both synchronous ingestion and the background queue, including cached extraction replay.
+- Conservatively moved clear one-time actions and temporary personal states to episodic, and reclassified clearly assistant-supported personal facts as semantic or procedural reference content.
+- Preserved structured controlled facts, long content, and multi-role transcripts without keyword-based layer changes.
+- Limited strong-equivalence deduplication to same-event records with matching normalized content and otherwise identical metadata, merging only their source-event evidence.
+
 ## 0.7.5-alpha.22
 
 This is a local private source version, not a published release, and it makes no measured speedup claim. Historical benchmark results remain attributed to the versions that produced them.
