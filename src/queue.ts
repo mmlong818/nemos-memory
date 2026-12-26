@@ -12,6 +12,7 @@
 
 import { analyze } from "./analyzer.js";
 import { enrichIngestionDerived } from "./ingestion-enrichment.js";
+import { acquireExtractionLease } from "./extraction-lease.js";
 import { resolveScenario } from "./prompts.js";
 import { decideDecay, resolveDecayConfig, type DecayConfig } from "./decay.js";
 import {
@@ -502,6 +503,18 @@ export class NemosWorker {
   private async runJob(row: IngestQueueRow): Promise<number> {
     const archival = this.deps.storage.get(row.tenant_id, row.user_id, "archival", row.archival_id);
     if (!archival) throw new Error(`[nemos] missing archival for ingest: ${row.archival_id}`);
+    const extractionOwner = `extract_worker_${process.pid}_${newId("archival")}`;
+    const extractionLease = acquireExtractionLease(
+      this.deps.storage,
+      row.tenant_id,
+      row.user_id,
+      row.archival_id,
+      extractionOwner,
+    );
+    try {
+    if (this.deps.lifecycle.status(row.archival_id)?.completed) {
+      return this.deps.lifecycle.loadExtraction(row.archival_id)?.length ?? 0;
+    }
     const cached = this.deps.lifecycle.loadExtraction(row.archival_id);
     const scenarioRaw = row.scenario_json
       ? (JSON.parse(row.scenario_json) as string | ScenarioProfile)
@@ -519,9 +532,18 @@ export class NemosWorker {
         contentDate: row.content_date ?? undefined,
         doubleCheck: perspectives?.length ? false : this.features.features?.doubleCheck !== false,
         perspectives,
+        extractionConcurrency: this.features.features?.extractionConcurrency,
+        checkpoint: {
+          storage: this.deps.storage,
+          tenantId: row.tenant_id,
+          userId: row.user_id,
+          eventId: row.archival_id,
+          assertLease: extractionLease.assertOwned,
+        },
       });
       analyzedDerived = result.derived;
     }
+    extractionLease.assertOwned();
     const derived = enrichIngestionDerived({
       content: row.content,
       analyzedDerived,
@@ -533,6 +555,7 @@ export class NemosWorker {
       contentDate: row.content_date ?? undefined,
       profile,
     });
+    extractionLease.assertOwned();
     this.deps.lifecycle.recordExtraction(row.archival_id, derived);
     const result = await this.deps.lifecycle.processDerived(row.tenant_id, row.user_id, row.archival_id, derived);
     this.deps.lifecycle.markScheduled(row.archival_id, { background: true });
@@ -542,5 +565,8 @@ export class NemosWorker {
       void this.maybeAutoReflect(row.tenant_id, row.user_id, row.scope);
     }
     return result.persisted.length;
+    } finally {
+      extractionLease.release();
+    }
   }
 }

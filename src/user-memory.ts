@@ -3,9 +3,11 @@
 //
 // 公开类，调用方通过 mem.forUser(userId) 拿到实例。
 
+import { createHash } from "node:crypto";
 import { analyze } from "./analyzer.js";
 import { ClaimService } from "./claim-service.js";
 import { enrichIngestionDerived } from "./ingestion-enrichment.js";
+import { acquireExtractionLease } from "./extraction-lease.js";
 import { RecallService, RecallTraceStore } from "./recall.js";
 import { resolveScenario } from "./prompts.js";
 import { DEFAULT_PERSPECTIVES } from "./perspectives.js";
@@ -25,6 +27,7 @@ import type { NemosWorker } from "./queue.js";
 import type { LifecycleOrchestrator } from "./lifecycle.js";
 import {
   LAYERS,
+  LIFECYCLE_ALGORITHM_VERSION,
   SCHEMA_VERSION,
   type ContextOptions,
   type CorrectionInput,
@@ -50,6 +53,7 @@ import {
   type RecallOptions,
   type RecallTrace,
   type RouteResult,
+  type ScenarioProfile,
   type SearchOptions,
   type Storyline,
   type StorylinePatch,
@@ -113,16 +117,80 @@ export class UserMemory {
     const trimmed = (content || "").trim();
     if (!trimmed) throw new Error("[nemos] ingest content is empty");
 
+    if (options.retryEventId && options.background === true) {
+      throw new Error("[nemos] retryEventId is only for synchronous ingest; background jobs retry through the worker queue");
+    }
+    if (options.retryEventId && options.skipAnalysis === true) {
+      throw new Error("[nemos] retryEventId cannot be combined with skipAnalysis");
+    }
     const visibility = options.visibility ? normalizeVisibility(options.visibility) : undefined;
     const profile = resolveScenario(options.scenario);
-    const archival = this.buildArchivalOnly(trimmed, scope, options.originAgent, options.identity);
-    if (visibility) archival.visibility = visibility;
-    if (options.contentDate) archival.event_at = options.contentDate;
-    if (profile?.privacy?.sensitive) archival.sensitive = true;
-    if (profile?.name && profile.name !== "default") archival.scenario = profile.name;
-    if (profile?.utteranceMode) archival.utterance_mode = profile.utteranceMode;
-    this.lifecycle.appendEvent(this.tenantId, this.userId, archival);
-    await this.maybeEmbed(archival);
+    let archival: Memory;
+    if (options.retryEventId) {
+      const existing = this.storage.get(
+        this.tenantId, this.userId, "archival", options.retryEventId,
+      );
+      if (!existing) throw new Error(`[nemos] retry event not found: ${options.retryEventId}`);
+      if (existing.content !== trimmed || existing.scope !== scope) {
+        throw new Error("[nemos] retry content and scope must match the original archival event");
+      }
+      if (visibility && visibilityFingerprint(existing.visibility) !== visibilityFingerprint(visibility)) {
+        throw new Error("[nemos] retry visibility must match the original archival event");
+      }
+      if (options.originAgent !== undefined && options.originAgent !== existing.source.origin_agent) {
+        throw new Error("[nemos] retry originAgent must match the original archival event");
+      }
+      if (options.contentDate !== undefined && options.contentDate !== existing.event_at) {
+        throw new Error("[nemos] retry contentDate must match the original archival event");
+      }
+      if (typeof options.scenario === "object" && !options.scenario.name) {
+        throw new Error("[nemos] retry with a custom scenario requires a stable scenario.name");
+      }
+      const originalScenario = existing.scenario ?? "default";
+      const requestedScenario = profile?.name ?? "default";
+      if (originalScenario !== requestedScenario) {
+        throw new Error("[nemos] retry scenario must match the original archival event");
+      }
+      const appendStage = this.storage.getLifecycleStage(
+        existing.id, "append", LIFECYCLE_ALGORITHM_VERSION,
+      );
+      const appendMetadata = appendStage?.metadata_json
+        ? JSON.parse(appendStage.metadata_json) as { extraction_profile_hash?: string }
+        : null;
+      if (!appendMetadata?.extraction_profile_hash) {
+        throw new Error("[nemos] retry event predates extraction profile checkpointing and cannot be resumed safely");
+      }
+      if (appendMetadata.extraction_profile_hash !== scenarioFingerprint(profile)) {
+        throw new Error("[nemos] retry scenario profile must match the original archival event");
+      }
+      if ((profile?.privacy?.sensitive === true) !== (existing.sensitive === true)) {
+        throw new Error("[nemos] retry sensitivity must match the original archival event");
+      }
+      if ((profile?.utteranceMode ?? null) !== (existing.utterance_mode ?? null)) {
+        throw new Error("[nemos] retry utterance mode must match the original archival event");
+      }
+      if (this.lifecycle.status(existing.id)?.completed) {
+        throw new Error(`[nemos] retry event is already complete: ${existing.id}`);
+      }
+      const backgroundOwner = this.storage.listPendingByUser(this.tenantId, this.userId)
+        .some((row) => row.archival_id === existing.id
+          && (row.status === "queued" || row.status === "analyzing"));
+      if (backgroundOwner) {
+        throw new Error(`[nemos] retry event is managed by the background queue: ${existing.id}`);
+      }
+      archival = existing;
+    } else {
+      archival = this.buildArchivalOnly(trimmed, scope, options.originAgent, options.identity);
+      if (visibility) archival.visibility = visibility;
+      if (options.contentDate) archival.event_at = options.contentDate;
+      if (profile?.privacy?.sensitive) archival.sensitive = true;
+      if (profile?.name && profile.name !== "default") archival.scenario = profile.name;
+      if (profile?.utteranceMode) archival.utterance_mode = profile.utteranceMode;
+      this.lifecycle.appendEvent(this.tenantId, this.userId, archival, {
+        extraction_profile_hash: scenarioFingerprint(profile),
+      });
+      await this.maybeEmbed(archival);
+    }
 
     if (options.skipAnalysis === true) {
       this.lifecycle.markSkipped(archival.id);
@@ -145,30 +213,57 @@ export class UserMemory {
       });
     }
 
+    const extractionOwner = `extract_sync_${process.pid}_${newId("archival")}`;
+    const extractionLease = acquireExtractionLease(
+      this.storage,
+      this.tenantId,
+      this.userId,
+      archival.id,
+      extractionOwner,
+    );
+    try {
+      if (this.lifecycle.status(archival.id)?.completed) {
+        throw new Error(`[nemos] retry event is already complete: ${archival.id}`);
+      }
     const useVerify = perspectives === undefined && this.config.features?.doubleCheck !== false;
+    const effectiveOriginAgent = options.originAgent ?? archival.source.origin_agent;
+    const effectiveContentDate = options.contentDate ?? archival.event_at;
     let analyzed: Awaited<ReturnType<typeof analyze>>;
     try {
-      analyzed = await analyze(trimmed, scope, this.llm, options.originAgent, {
-        profile,
-        contentDate: options.contentDate,
-        doubleCheck: useVerify,
-        perspectives,
-      });
+      const cached = options.retryEventId ? this.lifecycle.loadExtraction(archival.id) : null;
+      analyzed = cached
+        ? { archival, derived: cached }
+        : await analyze(trimmed, scope, this.llm, effectiveOriginAgent, {
+            profile,
+            contentDate: effectiveContentDate,
+            doubleCheck: useVerify,
+            perspectives,
+            extractionConcurrency: this.config.features?.extractionConcurrency,
+            checkpoint: {
+              storage: this.storage,
+              tenantId: this.tenantId,
+              userId: this.userId,
+              eventId: archival.id,
+              assertLease: extractionLease.assertOwned,
+            },
+          });
     } catch (error) {
       this.lifecycle.markFailure(archival.id, "extract", error);
       throw error;
     }
+    extractionLease.assertOwned();
     const extracted = enrichIngestionDerived({
       content: trimmed,
       analyzedDerived: analyzed.derived,
       scope,
-      originAgent: options.originAgent,
+      originAgent: effectiveOriginAgent,
       archivalId: archival.id,
       archivalSource: archival.source,
       visibility: archival.visibility,
-      contentDate: options.contentDate,
+      contentDate: effectiveContentDate,
       profile,
     });
+    extractionLease.assertOwned();
     this.lifecycle.recordExtraction(archival.id, extracted);
     let persisted: Memory[];
     let hasConflict: boolean;
@@ -204,6 +299,9 @@ export class UserMemory {
       derived: persisted,
       verification_stats: analyzed.verification_stats,
     };
+    } finally {
+      extractionLease.release();
+    }
   }
   /** v0.3：拿当前 user 配置中的 perspectives；不显式启用 → undefined。 */
   private resolvePerspectives(): Perspective[] | undefined {
@@ -913,4 +1011,28 @@ export class UserMemory {
       generation: 1,
     };
   }
+}
+
+function visibilityFingerprint(visibility: Memory["visibility"]): string {
+  if (!visibility) return "legacy-default";
+  const normalized = normalizeVisibility(visibility);
+  const shared = (normalized.sharedWith ?? [])
+    .map((item) => `${item.kind}:${item.id ?? ""}`)
+    .sort();
+  return JSON.stringify([normalized.owner.kind, normalized.owner.id ?? "", shared]);
+}
+
+function scenarioFingerprint(profile: ScenarioProfile | undefined): string {
+  return createHash("sha256").update(stableJson(profile ?? null), "utf8").digest("hex");
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => left.localeCompare(right));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
 }

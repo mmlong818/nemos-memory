@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.5-alpha.22
+
+This is a local private source version, not a published release, and it makes no measured speedup claim. Historical benchmark results remain attributed to the versions that produced them.
+
+- Processed independent derived-memory chunks in parallel.
+- Merged chunk results in original input order so scheduling does not reorder persisted output.
+- Resumed interrupted processing from recorded completion boundaries and reused completed chunks.
+
 ## 0.7.5-alpha.21
 
 This is the local source version and remains a private package; it is not a claim that alpha.21 has been published. No measured performance improvement is claimed, and no historical benchmark result is changed.

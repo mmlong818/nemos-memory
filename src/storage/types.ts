@@ -76,6 +76,16 @@ export interface StorageNamespace {
   userId?: string;
 }
 
+export interface ExtractionChunkCheckpoint {
+  tenantId: string;
+  userId: string;
+  eventId: string;
+  configHash: string;
+  chunkIndex: number;
+  inputHash: string;
+  result: Memory[];
+}
+
 export interface SearchFilter {
   /** v0.2：是否包含 sensitive 记录；默认 false。 */
   includeSensitive?: boolean;
@@ -160,6 +170,34 @@ export interface Storage {
     modelId: string,
     contentHash: string,
   ): void;
+  getExtractionChunkCheckpoint(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+    configHash: string,
+    chunkIndex: number,
+    inputHash: string,
+  ): Memory[] | null;
+  putExtractionChunkCheckpoint(checkpoint: ExtractionChunkCheckpoint): void;
+  deleteExtractionChunkCheckpoints(tenantId: string, userId: string, eventId: string): boolean;
+  /** SQLite 在敏感块缓存删除后截断 WAL；内存实现为 no-op。 */
+  flushExtractionChunkDeletes(): void;
+  tryAcquireExtractionLease(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+    owner: string,
+    leaseUntil: string,
+    now: string,
+  ): boolean;
+  renewExtractionLease(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+    owner: string,
+    leaseUntil: string,
+  ): boolean;
+  releaseExtractionLease(tenantId: string, userId: string, eventId: string, owner: string): void;
   list(
     tenantId: string,
     userId: string,

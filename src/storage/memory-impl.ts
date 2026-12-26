@@ -26,6 +26,7 @@ import {
 } from "../types.js";
 import type {
   DecayCandidate,
+  ExtractionChunkCheckpoint,
   IdentityMemoryStateChange,
   IdentityMemoryStateChangeInput,
   IngestQueueRow,
@@ -48,6 +49,8 @@ export class InMemoryStorage implements Storage {
     { vec: Float32Array; modelId: string; layer: Layer; scope: string }
   >();
   private readonly embeddingCheckpoints = new Map<string, Float32Array>();
+  private readonly extractionChunkCheckpoints = new Map<string, Memory[]>();
+  private readonly extractionLeases = new Map<string, { owner: string; leaseUntil: string }>();
   private readonly eventMetadata = new Map<string, EventMetadata>();
   private readonly eventSequences = new Map<string, number>();
   private readonly lifecycleStages = new Map<string, LifecycleStageRecord>();
@@ -130,6 +133,82 @@ export class InMemoryStorage implements Storage {
 
   deleteEmbeddingCheckpoint(tenantId: string, userId: string, modelId: string, contentHash: string): void {
     this.embeddingCheckpoints.delete(JSON.stringify([tenantId, userId, modelId, contentHash]));
+  }
+
+  getExtractionChunkCheckpoint(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+    configHash: string,
+    chunkIndex: number,
+    inputHash: string,
+  ): Memory[] | null {
+    const value = this.extractionChunkCheckpoints.get(
+      JSON.stringify([tenantId, userId, eventId, configHash, chunkIndex, inputHash]),
+    );
+    return value ? structuredClone(value) : null;
+  }
+
+  putExtractionChunkCheckpoint(checkpoint: ExtractionChunkCheckpoint): void {
+    const key = JSON.stringify([
+      checkpoint.tenantId,
+      checkpoint.userId,
+      checkpoint.eventId,
+      checkpoint.configHash,
+      checkpoint.chunkIndex,
+      checkpoint.inputHash,
+    ]);
+    this.extractionChunkCheckpoints.set(key, structuredClone(checkpoint.result));
+  }
+
+  deleteExtractionChunkCheckpoints(tenantId: string, userId: string, eventId: string): boolean {
+    const prefix = JSON.stringify([tenantId, userId, eventId]).slice(0, -1) + ",";
+    let deleted = false;
+    for (const key of this.extractionChunkCheckpoints.keys()) {
+      if (key.startsWith(prefix)) {
+        this.extractionChunkCheckpoints.delete(key);
+        deleted = true;
+      }
+    }
+    return deleted;
+  }
+
+  flushExtractionChunkDeletes(): void {
+    // In-memory checkpoints disappear immediately on delete.
+  }
+
+  tryAcquireExtractionLease(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+    owner: string,
+    leaseUntil: string,
+    now: string,
+  ): boolean {
+    const key = JSON.stringify([tenantId, userId, eventId]);
+    const current = this.extractionLeases.get(key);
+    if (current && current.leaseUntil > now) return false;
+    this.extractionLeases.set(key, { owner, leaseUntil });
+    return true;
+  }
+
+  renewExtractionLease(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+    owner: string,
+    leaseUntil: string,
+  ): boolean {
+    const key = JSON.stringify([tenantId, userId, eventId]);
+    const current = this.extractionLeases.get(key);
+    if (!current || current.owner !== owner) return false;
+    this.extractionLeases.set(key, { owner, leaseUntil });
+    return true;
+  }
+
+  releaseExtractionLease(tenantId: string, userId: string, eventId: string, owner: string): void {
+    const key = JSON.stringify([tenantId, userId, eventId]);
+    if (this.extractionLeases.get(key)?.owner === owner) this.extractionLeases.delete(key);
   }
 
   list(

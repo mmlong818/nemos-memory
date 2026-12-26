@@ -15,6 +15,7 @@ const BASE_BACKOFF_MS = 500;
 
 export class AnthropicProvider implements LLMProvider {
   readonly name = "anthropic";
+  readonly modelId: string;
   private readonly apiKey: string;
   private readonly model: string;
 
@@ -22,6 +23,7 @@ export class AnthropicProvider implements LLMProvider {
     if (!apiKey) throw new Error("[nemos] Anthropic provider 缺少 apiKey");
     this.apiKey = apiKey;
     this.model = model || DEFAULT_ANTHROPIC_MODEL;
+    this.modelId = `anthropic:${this.model}`;
   }
 
   async chat(system: string, user: string): Promise<string> {
@@ -59,6 +61,7 @@ export class AnthropicProvider implements LLMProvider {
 
 export class OpenAIProvider implements LLMProvider {
   readonly name = "openai";
+  readonly modelId: string;
   private readonly apiKey: string;
   private readonly model: string;
 
@@ -66,6 +69,7 @@ export class OpenAIProvider implements LLMProvider {
     if (!apiKey) throw new Error("[nemos] OpenAI provider 缺少 apiKey");
     this.apiKey = apiKey;
     this.model = model || DEFAULT_OPENAI_MODEL;
+    this.modelId = `openai:${this.model}`;
   }
 
   async chat(system: string, user: string): Promise<string> {
@@ -99,6 +103,7 @@ export class OpenAIProvider implements LLMProvider {
 
 export class ZhipuProvider implements LLMProvider {
   readonly name = "zhipu";
+  readonly modelId: string;
   private readonly apiKey: string;
   private readonly model: string;
 
@@ -106,6 +111,7 @@ export class ZhipuProvider implements LLMProvider {
     if (!apiKey) throw new Error("[nemos] Zhipu provider 缺少 apiKey");
     this.apiKey = apiKey;
     this.model = model || DEFAULT_ZHIPU_MODEL;
+    this.modelId = `zhipu:${this.model}`;
   }
 
   async chat(system: string, user: string): Promise<string> {
@@ -139,6 +145,7 @@ export class ZhipuProvider implements LLMProvider {
 
 export class CustomProvider implements LLMProvider {
   readonly name: string;
+  readonly modelId: string;
   private readonly fn: (system: string, user: string) => Promise<string>;
 
   constructor(
@@ -147,6 +154,7 @@ export class CustomProvider implements LLMProvider {
   ) {
     this.fn = fn;
     this.name = name;
+    this.modelId = `custom:${name}`;
   }
 
   chat(system: string, user: string): Promise<string> {

@@ -32,7 +32,12 @@ export class LifecycleOrchestrator {
     private readonly options: LifecycleOptions,
   ) {}
 
-  appendEvent(tenantId: string, userId: string, archival: Memory): EventMetadata {
+  appendEvent(
+    tenantId: string,
+    userId: string,
+    archival: Memory,
+    appendMetadata: Record<string, unknown> | null = null,
+  ): EventMetadata {
     archival.generation = 0;
     return this.storage.transaction(() => {
       const existing = this.storage.getEventMetadata(archival.id);
@@ -47,7 +52,7 @@ export class LifecycleOrchestrator {
         created_at: archival.created_at,
       });
       this.storage.insert(tenantId, userId, archival);
-      this.writeStage(archival.id, "append", "completed", 0, null);
+      this.writeStage(archival.id, "append", "completed", 0, appendMetadata);
       return event;
     });
   }
@@ -95,7 +100,17 @@ export class LifecycleOrchestrator {
   }
   recordExtraction(eventId: string, derived: Memory[]): void {
     const normalized = derived.map((memory) => ({ ...memory, generation: memory.generation ?? 1 }));
-    this.writeStage(eventId, "extract", "completed", 1, { derived: normalized });
+    const event = this.storage.getEventMetadata(eventId);
+    let deletedChunkCheckpoints = false;
+    this.storage.transaction(() => {
+      this.writeStage(eventId, "extract", "completed", 1, { derived: normalized });
+      if (event) {
+        deletedChunkCheckpoints = this.storage.deleteExtractionChunkCheckpoints(
+          event.tenant_id, event.user_id, eventId,
+        );
+      }
+    });
+    if (deletedChunkCheckpoints) this.storage.flushExtractionChunkDeletes();
   }
 
   loadExtraction(eventId: string): Memory[] | null {

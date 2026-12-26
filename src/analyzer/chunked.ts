@@ -5,9 +5,15 @@
 // 再叠加视角调用会爆 token + 复杂度）。
 
 import type { IngestResult, LLMProvider, Memory } from "../types.js";
+import { createHash } from "node:crypto";
+import { SYSTEM_PROMPT, composeSystemPrompt } from "../prompts.js";
 import type { AnalyzeOptions } from "./options.js";
 import { applyExclude, buildArchival } from "./build-memory.js";
 import { analyzeOnce } from "./single-pass.js";
+
+const EXTRACTION_CHUNK_ALGORITHM_VERSION = "1";
+const DEFAULT_EXTRACTION_CONCURRENCY = 3;
+const MAX_EXTRACTION_CONCURRENCY = 32;
 
 export async function analyzeChunked(
   fullContent: string,
@@ -28,23 +34,66 @@ export async function analyzeChunked(
     options.contentDate,
   );
 
-  // 每段独立分析
-  const perChunkResults: Memory[][] = [];
-  for (const chunk of chunks) {
-    const sub = await analyzeOnce(chunk, scope, llm, originAgent, {
+  // 每段独立分析。仅 chunk 间并发；单块内部仍完全沿用 analyzeOnce。
+  const chunkInputHashes = chunks.map(hashText);
+  const configHash = extractionConfigHash(
+    chunks,
+    scope,
+    llm,
+    originAgent,
+    options,
+  );
+  const perChunkResults = new Array<Memory[] | undefined>(chunks.length);
+  const missingIndexes: number[] = [];
+  for (let index = 0; index < chunks.length; index += 1) {
+    const cached = options.checkpoint?.storage.getExtractionChunkCheckpoint(
+      options.checkpoint.tenantId,
+      options.checkpoint.userId,
+      options.checkpoint.eventId,
+      configHash,
+      index,
+      chunkInputHashes[index]!,
+    );
+    if (cached) {
+      perChunkResults[index] = cached.map((memory) => ({ ...memory, archival_ref: archival.id }));
+    } else {
+      missingIndexes.push(index);
+    }
+  }
+
+  const concurrency = normalizeConcurrency(options.extractionConcurrency);
+  await runBounded(missingIndexes, concurrency, async (index) => {
+    options.checkpoint?.assertLease?.();
+    const sub = await analyzeOnce(chunks[index]!, scope, llm, originAgent, {
       ...options,
       doubleCheck: false,
       perspectives: undefined,
     });
-    // 每段的 derived 重写 archival_ref 指回主 archival
-    const fixed = sub.derived.map((d) => ({ ...d, archival_ref: archival.id }));
-    perChunkResults.push(fixed);
-  }
+    options.checkpoint?.assertLease?.();
+    if (options.checkpoint) {
+      options.checkpoint.storage.transaction(() => {
+        options.checkpoint!.storage.putExtractionChunkCheckpoint({
+          tenantId: options.checkpoint!.tenantId,
+          userId: options.checkpoint!.userId,
+          eventId: options.checkpoint!.eventId,
+          configHash,
+          chunkIndex: index,
+          inputHash: chunkInputHashes[index]!,
+          result: sub.derived,
+        });
+      });
+    }
+    perChunkResults[index] = sub.derived.map((memory) => ({
+      ...memory,
+      archival_ref: archival.id,
+    }));
+  });
 
   // dedupe：按 layer + content（trim/lowercase）去重；保留先出现的
   const seen = new Set<string>();
   const merged: Memory[] = [];
   for (const arr of perChunkResults) {
+    if (!arr) throw new Error("[nemos] extraction chunk result missing after completion");
     for (const m of arr) {
       const key = `${m.layer}:${m.content.trim().toLowerCase()}`;
       if (seen.has(key)) continue;
@@ -55,4 +104,76 @@ export async function analyzeChunked(
 
   const filtered = applyExclude(merged, profile);
   return { archival, derived: filtered };
+}
+
+async function runBounded(
+  indexes: number[],
+  concurrency: number,
+  run: (index: number) => Promise<void>,
+): Promise<void> {
+  let cursor = 0;
+  let firstError: unknown;
+  const worker = async (): Promise<void> => {
+    while (firstError === undefined) {
+      const position = cursor;
+      if (position >= indexes.length) return;
+      cursor += 1;
+      const index = indexes[position]!;
+      try {
+        await run(index);
+      } catch (error) {
+        if (firstError === undefined) firstError = error;
+      }
+    }
+  };
+  await Promise.all(Array.from(
+    { length: Math.min(concurrency, indexes.length) },
+    () => worker(),
+  ));
+  if (firstError !== undefined) throw firstError;
+}
+
+function normalizeConcurrency(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_EXTRACTION_CONCURRENCY;
+  if (!Number.isInteger(value) || value < 1 || value > MAX_EXTRACTION_CONCURRENCY) {
+    throw new Error(`[nemos] extractionConcurrency must be an integer between 1 and ${MAX_EXTRACTION_CONCURRENCY}`);
+  }
+  return value;
+}
+
+function extractionConfigHash(
+  chunks: string[],
+  scope: string,
+  llm: LLMProvider,
+  originAgent: string | undefined,
+  options: AnalyzeOptions,
+): string {
+  const systemPrompt = options.profile
+    ? composeSystemPrompt(SYSTEM_PROMPT, options.profile)
+    : SYSTEM_PROMPT;
+  return hashText(stableJson({
+    algorithm: EXTRACTION_CHUNK_ALGORITHM_VERSION,
+    model: llm.modelId ?? llm.name,
+    promptHash: hashText(systemPrompt),
+    scope,
+    originAgent: originAgent ?? null,
+    contentDate: options.contentDate ?? null,
+    profile: options.profile ?? null,
+    chunkInputHashes: chunks.map(hashText),
+  }));
+}
+
+function hashText(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
 }

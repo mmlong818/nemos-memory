@@ -482,6 +482,11 @@ export interface IngestOptions {
    * 不传则按「该用户私有」处理。
    */
   visibility?: MemoryVisibility;
+  /**
+   * 复用一次失败的同步 ingest 事件继续抽取。内容与 scope 必须和原 archival 完全一致；
+   * background 任务由队列自动重试，不使用此字段。
+   */
+  retryEventId?: string;
 }
 
 export interface IngestResult {
@@ -776,6 +781,8 @@ export interface LLMProvider {
   chat(system: string, user: string): Promise<string>;
   /** provider 自描述（用于 audit / debug） */
   readonly name: string;
+  /** 模型级缓存隔离标识；自定义 provider 未提供时回退到 name。 */
+  readonly modelId?: string;
 }
 
 export interface EmbeddingProvider {
@@ -1009,6 +1016,8 @@ export interface NemosConfig {
     doubleCheck?: boolean;
     /** 默认 true：ingest 自动跑 analyzer */
     autoIngest?: boolean;
+    /** 长内容独立块的最大并发数。默认 3；设为 1 可恢复串行执行。 */
+    extractionConcurrency?: number;
     /**
      * v0.3：多视角抽取。
      * - 不传 / undefined → 走 v0.2 doubleCheck 路径（兼容）

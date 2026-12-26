@@ -1,6 +1,7 @@
 // analyzer/options.ts — AnalyzeOptions 类型（共用，避免循环依赖）
 
 import type { Perspective, ScenarioProfile } from "../types.js";
+import type { Storage } from "../storage.js";
 
 export interface AnalyzeOptions {
   /** scenario profile（已解析后的 object；上层调用 resolveScenario 转换好） */
@@ -15,4 +16,14 @@ export interface AnalyzeOptions {
    * chunking 触发时自动关（chunking 自身已是跨段冗余）。
    */
   perspectives?: Perspective[];
+  /** 长内容独立块最大并发数；默认 3。 */
+  extractionConcurrency?: number;
+  /** @internal SDK ingest 路径的块级断点上下文。 */
+  checkpoint?: {
+    storage: Storage;
+    tenantId: string;
+    userId: string;
+    eventId: string;
+    assertLease?: () => void;
+  };
 }

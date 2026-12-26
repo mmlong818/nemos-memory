@@ -35,6 +35,7 @@ import {
 } from "../types.js";
 import type {
   DecayCandidate,
+  ExtractionChunkCheckpoint,
   IdentityMemoryStateChange,
   IdentityMemoryStateChangeInput,
   IngestQueueRow,
@@ -74,6 +75,7 @@ import { parseMemoryTimestamp } from "../memory-time.js";
 
 export class SqliteStorage implements Storage {
   private readonly db: Database.Database;
+  private extractionDeleteFlushPending = false;
 
   /** sqlite-vec 是否加载成功（true → searchEmbedding 走 SQL 侧余弦）。 */
   private readonly vecEnabled: boolean;
@@ -81,6 +83,7 @@ export class SqliteStorage implements Storage {
   constructor(path: string) {
     this.db = new Database(path);
     this.db.pragma("journal_mode = WAL");
+    this.db.pragma("secure_delete = ON");
     this.db.pragma("foreign_keys = ON");
     // 多写者时排队等锁而非立即抛 SQLITE_BUSY（多进程/多实例的前提）
     this.db.pragma("busy_timeout = 5000");
@@ -300,6 +303,87 @@ export class SqliteStorage implements Storage {
     this.db.prepare(`DELETE FROM nemos_embedding_checkpoints
       WHERE tenant_id=? AND user_id=? AND model_id=? AND content_hash=?`)
       .run(tenantId, userId, modelId, contentHash);
+  }
+
+  getExtractionChunkCheckpoint(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+    configHash: string,
+    chunkIndex: number,
+    inputHash: string,
+  ): Memory[] | null {
+    const row = this.db.prepare(`SELECT result_json FROM nemos_extraction_chunk_checkpoints
+      WHERE tenant_id=? AND user_id=? AND event_id=? AND config_hash=?
+        AND chunk_index=? AND input_hash=?`)
+      .get(tenantId, userId, eventId, configHash, chunkIndex, inputHash) as
+      { result_json: string } | undefined;
+    return row ? JSON.parse(row.result_json) as Memory[] : null;
+  }
+
+  putExtractionChunkCheckpoint(checkpoint: ExtractionChunkCheckpoint): void {
+    this.db.prepare(`INSERT OR REPLACE INTO nemos_extraction_chunk_checkpoints
+      (tenant_id,user_id,event_id,config_hash,chunk_index,input_hash,result_json,created_at)
+      VALUES (?,?,?,?,?,?,?,?)`).run(
+      checkpoint.tenantId,
+      checkpoint.userId,
+      checkpoint.eventId,
+      checkpoint.configHash,
+      checkpoint.chunkIndex,
+      checkpoint.inputHash,
+      JSON.stringify(checkpoint.result),
+      new Date().toISOString(),
+    );
+  }
+
+  deleteExtractionChunkCheckpoints(tenantId: string, userId: string, eventId: string): boolean {
+    const result = this.db.prepare(`DELETE FROM nemos_extraction_chunk_checkpoints
+      WHERE tenant_id=? AND user_id=? AND event_id=?`).run(tenantId, userId, eventId);
+    if (result.changes > 0) this.extractionDeleteFlushPending = true;
+    return this.extractionDeleteFlushPending;
+  }
+
+  flushExtractionChunkDeletes(): void {
+    // Cleanup must never turn a successful extraction into a failure merely
+    // because another connection currently holds a read snapshot.
+    this.db.pragma("wal_checkpoint(PASSIVE)");
+    this.extractionDeleteFlushPending = false;
+  }
+
+  tryAcquireExtractionLease(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+    owner: string,
+    leaseUntil: string,
+    now: string,
+  ): boolean {
+    const result = this.db.prepare(`INSERT INTO nemos_extraction_leases
+      (tenant_id,user_id,event_id,owner,lease_until) VALUES (?,?,?,?,?)
+      ON CONFLICT(tenant_id,user_id,event_id) DO UPDATE SET
+        owner=excluded.owner, lease_until=excluded.lease_until
+      WHERE nemos_extraction_leases.lease_until <= ?`)
+      .run(tenantId, userId, eventId, owner, leaseUntil, now);
+    return result.changes > 0;
+  }
+
+  renewExtractionLease(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+    owner: string,
+    leaseUntil: string,
+  ): boolean {
+    const result = this.db.prepare(`UPDATE nemos_extraction_leases SET lease_until=?
+      WHERE tenant_id=? AND user_id=? AND event_id=? AND owner=?`)
+      .run(leaseUntil, tenantId, userId, eventId, owner);
+    return result.changes > 0;
+  }
+
+  releaseExtractionLease(tenantId: string, userId: string, eventId: string, owner: string): void {
+    this.db.prepare(`DELETE FROM nemos_extraction_leases
+      WHERE tenant_id=? AND user_id=? AND event_id=? AND owner=?`)
+      .run(tenantId, userId, eventId, owner);
   }
 
   list(

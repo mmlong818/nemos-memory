@@ -64,6 +64,14 @@ export class Nemos {
           "请只显式启用一个；或两个都不传以使用默认（doubleCheck=true）。",
       );
     }
+    if (
+      f?.extractionConcurrency !== undefined
+      && (!Number.isInteger(f.extractionConcurrency)
+        || f.extractionConcurrency < 1
+        || f.extractionConcurrency > 32)
+    ) {
+      throw new Error("[nemos] features.extractionConcurrency must be an integer between 1 and 32");
+    }
 
     this.storage = makeStorage(config.storage);
     this.llm = makeProvider(config.llm);

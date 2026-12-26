@@ -368,6 +368,29 @@ export function applyMigrations(db: Database.Database): void {
       created_at  TEXT NOT NULL,
       PRIMARY KEY (tenant_id, user_id, model_id, content_hash)
     );
+
+    CREATE TABLE IF NOT EXISTS nemos_extraction_chunk_checkpoints (
+      tenant_id   TEXT NOT NULL,
+      user_id     TEXT NOT NULL,
+      event_id    TEXT NOT NULL,
+      config_hash TEXT NOT NULL,
+      chunk_index INTEGER NOT NULL,
+      input_hash  TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      created_at  TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, event_id, config_hash, chunk_index)
+    );
+    CREATE INDEX IF NOT EXISTS idx_extract_chunk_event
+      ON nemos_extraction_chunk_checkpoints(tenant_id, user_id, event_id);
+
+    CREATE TABLE IF NOT EXISTS nemos_extraction_leases (
+      tenant_id  TEXT NOT NULL,
+      user_id    TEXT NOT NULL,
+      event_id   TEXT NOT NULL,
+      owner      TEXT NOT NULL,
+      lease_until TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, event_id)
+    );
   `);
 
   // v0.3：后台 ingest 队列
