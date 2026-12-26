@@ -47,6 +47,7 @@ export class InMemoryStorage implements Storage {
     string,
     { vec: Float32Array; modelId: string; layer: Layer; scope: string }
   >();
+  private readonly embeddingCheckpoints = new Map<string, Float32Array>();
   private readonly eventMetadata = new Map<string, EventMetadata>();
   private readonly eventSequences = new Map<string, number>();
   private readonly lifecycleStages = new Map<string, LifecycleStageRecord>();
@@ -117,6 +118,18 @@ export class InMemoryStorage implements Storage {
       layer,
       scope: mem.scope,
     });
+  }
+
+  getEmbeddingCheckpoint(tenantId: string, userId: string, modelId: string, contentHash: string): Float32Array | null {
+    return this.embeddingCheckpoints.get(JSON.stringify([tenantId, userId, modelId, contentHash])) ?? null;
+  }
+
+  putEmbeddingCheckpoint(tenantId: string, userId: string, modelId: string, contentHash: string, embedding: Float32Array): void {
+    this.embeddingCheckpoints.set(JSON.stringify([tenantId, userId, modelId, contentHash]), embedding.slice());
+  }
+
+  deleteEmbeddingCheckpoint(tenantId: string, userId: string, modelId: string, contentHash: string): void {
+    this.embeddingCheckpoints.delete(JSON.stringify([tenantId, userId, modelId, contentHash]));
   }
 
   list(

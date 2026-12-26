@@ -141,6 +141,25 @@ export interface Storage {
     embedding: Float32Array,
     modelId: string,
   ): void;
+  getEmbeddingCheckpoint(
+    tenantId: string,
+    userId: string,
+    modelId: string,
+    contentHash: string,
+  ): Float32Array | null;
+  putEmbeddingCheckpoint(
+    tenantId: string,
+    userId: string,
+    modelId: string,
+    contentHash: string,
+    embedding: Float32Array,
+  ): void;
+  deleteEmbeddingCheckpoint(
+    tenantId: string,
+    userId: string,
+    modelId: string,
+    contentHash: string,
+  ): void;
   list(
     tenantId: string,
     userId: string,

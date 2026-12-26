@@ -8,7 +8,7 @@ Nemos Memory is built for AI assistants, agents, companion applications, and per
 
 It ships as an embedded TypeScript SDK backed by local SQLite. Applications can integrate it without deploying a separate vector database or memory server.
 
-> Current source version: `0.7.5-alpha.20`. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. The package has not been published to the npm registry; install it from source as described below.
+> Current local source version: `0.7.5-alpha.21`. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Alpha.21 implements batched vector writes for derived memories, with a default batch size of 32 that is still being tuned, while retaining compatibility with single-item embedding interfaces. Retries reuse successfully completed batches, and derived memories from an incomplete batch are not searchable until persistence completes. The package remains `private` and has not been published to the npm registry; these functional statements do not claim a measured performance improvement.
 
 ## Why Nemos Memory
 
@@ -56,7 +56,7 @@ A new fact value does not erase the old record. Nemos Memory retains history and
 
 ## Formal evaluation
 
-`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current `0.7.5-alpha.20` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
+`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current `0.7.5-alpha.21` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
 
 | Product | Overall accuracy | Six-task macro average | Abstention accuracy | End-to-end P50 |
 |---|---:|---:|---:|---:|

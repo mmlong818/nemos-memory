@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.5-alpha.21
+
+This is the local source version and remains a private package; it is not a claim that alpha.21 has been published. No measured performance improvement is claimed, and no historical benchmark result is changed.
+
+- Implemented batched vector writes for derived memories, using 32 items per batch by default while the batch size continues to be tuned.
+- Retained compatibility with single-item embedding interfaces.
+- Reused successfully completed batches during retries instead of repeating their vector writes.
+- Kept derived memories from incomplete batches out of retrieval until their persistence completes.
+
 ## 0.7.5-alpha.20
 
 This release has passed local build and test checks. It has no new benchmark results; the published LongMemEval figures remain the historical `0.7.5-alpha.17` results.

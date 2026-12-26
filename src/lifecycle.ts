@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { applyNormalizedAssertion, makeClaimKey, normalizeAssertion } from "./claims.js";
 import { reconcileAndCommit, type ReconcileOptions } from "./reconcile.js";
 import { extractEntities } from "./entity.js";
-import { prepareDerived, writePreparedDerived } from "./persist-derived.js";
+import { clearEmbeddingCheckpoints, prepareDerived, writePreparedDerived } from "./persist-derived.js";
 import type { Storage } from "./storage.js";
 import {
   LIFECYCLE_ALGORITHM_VERSION,
@@ -130,7 +130,9 @@ export class LifecycleOrchestrator {
         this.normalizeMemory(tenantId, userId, next);
         return next;
       });
-      const prepared = await prepareDerived(this.embedding, this.log, guarded);
+      const prepared = await prepareDerived(this.embedding, this.log, guarded, {
+        storage: this.storage, tenantId, userId,
+      });
       const results = prepared.map((item) => reconcileAndCommit(
         this.storage,
         tenantId,
@@ -142,6 +144,7 @@ export class LifecycleOrchestrator {
       ));
       reconcileConflict = results.some((result) => result.hasConflict);
       persisted = [...new Map(results.map((result) => [result.memory.id, result.memory])).values()];
+      clearEmbeddingCheckpoints(this.storage, tenantId, userId, prepared);
       this.writeStage(eventId, "persist", "completed", 1, {
         memory_ids: persisted.map((memory) => memory.id),
         operations: results.map((result) => result.operation.kind),

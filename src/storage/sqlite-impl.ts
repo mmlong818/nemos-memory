@@ -279,6 +279,29 @@ export class SqliteStorage implements Storage {
       .run(recordId, layer, tenantId, userId, rec.scope, modelId, embedding.length, buf);
   }
 
+  getEmbeddingCheckpoint(tenantId: string, userId: string, modelId: string, contentHash: string): Float32Array | null {
+    const row = this.db.prepare(`SELECT vector_blob FROM nemos_embedding_checkpoints
+      WHERE tenant_id=? AND user_id=? AND model_id=? AND content_hash=?`)
+      .get(tenantId, userId, modelId, contentHash) as { vector_blob: Buffer } | undefined;
+    return row ? bufferToFloat32(row.vector_blob) : null;
+  }
+
+  putEmbeddingCheckpoint(tenantId: string, userId: string, modelId: string, contentHash: string, embedding: Float32Array): void {
+    this.db.prepare(`INSERT OR REPLACE INTO nemos_embedding_checkpoints
+      (tenant_id,user_id,model_id,content_hash,dim,vector_blob,created_at)
+      VALUES (?,?,?,?,?,?,?)`).run(
+      tenantId, userId, modelId, contentHash, embedding.length,
+      Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength),
+      new Date().toISOString(),
+    );
+  }
+
+  deleteEmbeddingCheckpoint(tenantId: string, userId: string, modelId: string, contentHash: string): void {
+    this.db.prepare(`DELETE FROM nemos_embedding_checkpoints
+      WHERE tenant_id=? AND user_id=? AND model_id=? AND content_hash=?`)
+      .run(tenantId, userId, modelId, contentHash);
+  }
+
   list(
     tenantId: string,
     userId: string,

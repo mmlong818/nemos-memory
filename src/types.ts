@@ -780,6 +780,8 @@ export interface LLMProvider {
 
 export interface EmbeddingProvider {
   embed(text: string): Promise<Float32Array>;
+  /** Optional native batch path. Results must correspond to inputs by position. */
+  embedBatch?(texts: string[]): Promise<Float32Array[]>;
   readonly modelId: string;
   readonly dim: number;
 }
@@ -969,6 +971,7 @@ export type EmbeddingConfig =
   | {
       provider: "custom";
       embed: (text: string) => Promise<Float32Array>;
+      embedBatch?: (texts: string[]) => Promise<Float32Array[]>;
       modelId: string;
       dim: number;
     };

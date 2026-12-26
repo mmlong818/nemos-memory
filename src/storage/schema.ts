@@ -357,6 +357,17 @@ export function applyMigrations(db: Database.Database): void {
       PRIMARY KEY (record_id, layer)
     );
     CREATE INDEX IF NOT EXISTS idx_emb_tu ON nemos_embeddings(tenant_id, user_id);
+
+    CREATE TABLE IF NOT EXISTS nemos_embedding_checkpoints (
+      tenant_id   TEXT NOT NULL,
+      user_id     TEXT NOT NULL,
+      model_id    TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      dim         INTEGER NOT NULL,
+      vector_blob BLOB NOT NULL,
+      created_at  TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, model_id, content_hash)
+    );
   `);
 
   // v0.3：后台 ingest 队列

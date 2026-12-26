@@ -285,7 +285,9 @@ export async function runReflect(
   // 持久化新事实 + 失效被推翻的旧事实必须在同一事务里：两步分开提交时，
   // 中途崩溃会留下新旧矛盾并存（新事实已写、旧事实仍 active）。
   // embedding 计算（异步）在事务外先行完成。
-  const prepared = await prepareDerived(embedding, log, built);
+  const prepared = await prepareDerived(embedding, log, built, {
+    storage, tenantId: input.tenantId, userId: input.userId,
+  });
   let invalidated = 0;
   const persisted = storage.transaction(() => {
     const p = writePreparedDerived(storage, input.tenantId, input.userId, prepared);

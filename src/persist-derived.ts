@@ -5,6 +5,7 @@
 // （同步：单事务写入）。SQLite 事务不能跨 await，所以 LLM/embedding 网络调用必须
 // 全部发生在事务之外；reflect.ts 借这两个阶段把「写入新事实 + 失效旧事实」并进同一事务。
 
+import { createHash } from "node:crypto";
 import type { Storage } from "./storage.js";
 import type { EmbeddingProvider, LogLevel, Memory } from "./types.js";
 import { LAYERS } from "./types.js";
@@ -14,7 +15,17 @@ export interface PreparedDerived {
   memory: Memory;
   vec: Float32Array | null;
   modelId: string | null;
+  checkpointHash: string | null;
 }
+
+export interface EmbeddingCheckpointContext {
+  storage: Storage;
+  tenantId: string;
+  userId: string;
+}
+
+const EMBEDDING_BATCH_SIZE = 32;
+const EMBEDDING_BATCH_BYTE_BUDGET = 300 * 1024;
 
 /**
  * 阶段一（异步）：约束校验 + embedding 计算。守住：
@@ -27,6 +38,7 @@ export async function prepareDerived(
   embedding: EmbeddingProvider | null,
   log: (level: LogLevel, msg: string, meta?: Record<string, unknown>) => void,
   derived: Memory[],
+  checkpoint?: EmbeddingCheckpointContext,
 ): Promise<PreparedDerived[]> {
   const prepared: PreparedDerived[] = [];
   for (const d of derived) {
@@ -60,20 +72,92 @@ export async function prepareDerived(
       d.source.authoritative = false;
       d.source.kind = "derived";
     }
-    let vec: Float32Array | null = null;
-    let modelId: string | null = null;
-    if (embedding) {
-      try {
-        vec = await embedding.embed(d.content);
-        modelId = embedding.modelId;
-      } catch (e) {
-        log("warn", "embedding 失败（不阻塞）", {
-          id: d.id,
-          err: e instanceof Error ? e.message : String(e),
+    prepared.push({
+      memory: d,
+      vec: null,
+      modelId: embedding?.modelId ?? null,
+      checkpointHash: embedding ? contentHash(d.content) : null,
+    });
+  }
+  if (!embedding) return prepared;
+
+  const missingByHash = new Map<string, PreparedDerived[]>();
+  for (const item of prepared) {
+    const hash = item.checkpointHash!;
+    const cached = checkpoint?.storage.getEmbeddingCheckpoint(
+      checkpoint.tenantId, checkpoint.userId, embedding.modelId, hash,
+    );
+    if (cached && isValidVector(cached, embedding.dim)) {
+      item.vec = cached;
+      continue;
+    }
+    if (cached && checkpoint) {
+      checkpoint.storage.deleteEmbeddingCheckpoint(
+        checkpoint.tenantId, checkpoint.userId, embedding.modelId, hash,
+      );
+    }
+    const sameContent = missingByHash.get(hash);
+    if (sameContent) sameContent.push(item);
+    else missingByHash.set(hash, [item]);
+  }
+
+  const groups = makeEmbeddingGroups([...missingByHash.values()]);
+  for (const group of groups) {
+    if (!embedding.embedBatch) {
+      for (const items of group) {
+        try {
+          const vector = await embedding.embed(items[0]!.memory.content);
+          if (!isValidVector(vector, embedding.dim)) {
+            throw new Error(`embedding dimension/value mismatch: expected=${embedding.dim} actual=${vector.length}`);
+          }
+          if (checkpoint) {
+            checkpoint.storage.transaction(() => checkpoint.storage.putEmbeddingCheckpoint(
+              checkpoint.tenantId,
+              checkpoint.userId,
+              embedding.modelId,
+              items[0]!.checkpointHash!,
+              vector,
+            ));
+          }
+          for (const item of items) item.vec = vector;
+        } catch (e) {
+          logEmbeddingFailure(log, items, e);
+          if (checkpoint) throw e;
+        }
+      }
+      continue;
+    }
+    try {
+      const texts = group.map((items) => items[0]!.memory.content);
+      const vectors = await embedding.embedBatch(texts);
+      if (vectors.length !== group.length) {
+        throw new Error(`embedding batch size mismatch: expected=${group.length} actual=${vectors.length}`);
+      }
+      vectors.forEach((vector, index) => {
+        if (!isValidVector(vector, embedding.dim)) {
+          throw new Error(`embedding dimension/value mismatch at index ${index}: expected=${embedding.dim} actual=${vector.length}`);
+        }
+      });
+      if (checkpoint) {
+        checkpoint.storage.transaction(() => {
+          vectors.forEach((vector, index) => checkpoint.storage.putEmbeddingCheckpoint(
+            checkpoint.tenantId,
+            checkpoint.userId,
+            embedding.modelId,
+            group[index]![0]!.checkpointHash!,
+            vector,
+          ));
         });
       }
+      vectors.forEach((vector, index) => {
+        for (const item of group[index]!) item.vec = vector;
+      });
+    } catch (e) {
+      for (const items of group) logEmbeddingFailure(log, items, e);
+      // Lifecycle callers provide a checkpoint context. Keep completed batches
+      // reusable and stop before any partially embedded set can be published.
+      if (checkpoint) throw e;
     }
-    prepared.push({ memory: d, vec, modelId });
   }
   return prepared;
 }
@@ -99,6 +183,9 @@ export function writePreparedDerived(
       storage.insertEmbedding(tenantId, userId, p.memory.layer, p.memory.id, p.vec, p.modelId);
       p.memory.embedding_model_id = p.modelId;
     }
+    if (p.modelId && p.checkpointHash) {
+      storage.deleteEmbeddingCheckpoint(tenantId, userId, p.modelId, p.checkpointHash);
+    }
     persisted.push(p.memory);
   }
   return persisted;
@@ -115,6 +202,63 @@ export async function persistDerivedList(
   userId: string,
   derived: Memory[],
 ): Promise<Memory[]> {
-  const prepared = await prepareDerived(embedding, log, derived);
+  const prepared = await prepareDerived(embedding, log, derived, { storage, tenantId, userId });
   return storage.transaction(() => writePreparedDerived(storage, tenantId, userId, prepared));
+}
+
+export function clearEmbeddingCheckpoints(
+  storage: Storage,
+  tenantId: string,
+  userId: string,
+  prepared: PreparedDerived[],
+): void {
+  storage.transaction(() => {
+    for (const item of prepared) {
+      if (item.modelId && item.checkpointHash) {
+        storage.deleteEmbeddingCheckpoint(tenantId, userId, item.modelId, item.checkpointHash);
+      }
+    }
+  });
+}
+
+function contentHash(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+function isValidVector(vector: Float32Array, dim: number): boolean {
+  return vector.length === dim && vector.every(Number.isFinite);
+}
+
+function makeEmbeddingGroups(missing: PreparedDerived[][]): PreparedDerived[][][] {
+  const groups: PreparedDerived[][][] = [];
+  let group: PreparedDerived[][] = [];
+  let groupBytes = 0;
+  for (const items of missing) {
+    const bytes = Buffer.byteLength(items[0]!.memory.content, "utf8");
+    if (
+      group.length > 0
+      && (group.length >= EMBEDDING_BATCH_SIZE || groupBytes + bytes > EMBEDDING_BATCH_BYTE_BUDGET)
+    ) {
+      groups.push(group);
+      group = [];
+      groupBytes = 0;
+    }
+    group.push(items);
+    groupBytes += bytes;
+  }
+  if (group.length > 0) groups.push(group);
+  return groups;
+}
+
+function logEmbeddingFailure(
+  log: (level: LogLevel, msg: string, meta?: Record<string, unknown>) => void,
+  items: PreparedDerived[],
+  error: unknown,
+): void {
+  for (const item of items) {
+    log("warn", "embedding 失败（不阻塞）", {
+      id: item.memory.id,
+      err: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
