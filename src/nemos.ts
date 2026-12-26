@@ -9,7 +9,11 @@ import { makeStorage, type Storage } from "./storage.js";
 import { NemosWorker } from "./queue.js";
 import { LifecycleOrchestrator } from "./lifecycle.js";
 import { RecallTraceStore } from "./recall.js";
+import { EmbeddingIntegrityManager } from "./integrity.js";
 import type {
+  EmbeddingIntegrityRepairOptions,
+  EmbeddingIntegrityRepairResult,
+  EmbeddingIntegrityReport,
   IngestStatusInfo,
   LifecycleStatusInfo,
   LLMProvider,
@@ -46,6 +50,8 @@ export class Nemos {
   /** v0.3：后台 worker。任何模式下都构造（队列状态查询需要）。 */
   private readonly worker: NemosWorker;
   private readonly lifecycle: LifecycleOrchestrator;
+  private readonly integrity: EmbeddingIntegrityManager;
+  private readonly startupIntegrityRecovery: Promise<EmbeddingIntegrityRepairResult | null> | null;
   private readonly recallTraces = new RecallTraceStore();
 
   constructor(config: NemosConfig) {
@@ -101,6 +107,12 @@ export class Nemos {
         crossScopeLink: this.config.features?.crossScopeLink !== false,
       },
     );
+    this.integrity = new EmbeddingIntegrityManager(
+      this.storage,
+      this.embedding,
+      this.log,
+      this.config,
+    );
     // 构造 worker（共享 storage/llm/embedding）
     // 注意：构造立即跑 resetStaleAnalyzing 触碰 ingest_queue 表
     this.worker = new NemosWorker(
@@ -115,6 +127,17 @@ export class Nemos {
       this.config,
     );
     this.worker.start();
+    const shouldRecoverIntegrity = this.embedding !== null
+      && this.config.features?.integrity?.autoRepair !== false
+      && this.config.features?.integrity?.maxAutoRepairAttempts !== 0;
+    this.startupIntegrityRecovery = shouldRecoverIntegrity
+      ? this.integrity.startupRecovery(this.config.tenantId).catch((error) => {
+          this.log("warn", "[nemos integrity] startup recovery failed", {
+            err: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        })
+      : null;
   }
 
   /** v0.3：手动跑一次 worker tick（serverless 友好）。 */
@@ -156,12 +179,34 @@ export class Nemos {
       this.worker,
       this.lifecycle,
       this.recallTraces,
+      this.integrity,
     );
+  }
+
+  /** Read-only archival embedding health for the configured tenant. */
+  checkEmbeddingIntegrity(options?: EmbeddingIntegrityRepairOptions): EmbeddingIntegrityReport {
+    return this.integrity.check(this.config.tenantId, undefined, options);
+  }
+
+  /** Explicit bounded archival embedding repair for the configured tenant. */
+  repairEmbeddingIntegrity(options?: EmbeddingIntegrityRepairOptions): Promise<EmbeddingIntegrityRepairResult> {
+    return this.integrity.repair(this.config.tenantId, undefined, options);
   }
 
   /** 查询一个原始事件当前经过了哪些生命周期阶段。 */
   getLifecycleStatus(eventId: string): LifecycleStatusInfo | null {
-    return this.lifecycle.status(eventId);
+    const status = this.lifecycle.status(eventId);
+    if (!status) return null;
+    const integrityState = this.integrity.stateForEvent(
+      status.event.tenant_id, status.event.user_id, eventId,
+    );
+    if (!integrityState) return status;
+    return {
+      ...status,
+      integrity_state: integrityState,
+      completed: status.completed && integrityState !== "degraded",
+      failed: status.failed || integrityState === "degraded",
+    };
   }
   /**
    * Power-user 接口：暴露底层组件给高级用户做组合。
@@ -179,10 +224,12 @@ export class Nemos {
    */
   close(): Promise<void> {
     this.worker.stop();
-    if (!this.worker.hasInFlight()) {
+    if (!this.startupIntegrityRecovery && !this.worker.hasInFlight()) {
       this.storage.close();
       return Promise.resolve();
     }
-    return this.worker.drain().then(() => this.storage.close());
+    return (this.startupIntegrityRecovery ?? Promise.resolve())
+      .then(() => this.worker.hasInFlight() ? this.worker.drain() : undefined)
+      .then(() => this.storage.close());
   }
 }

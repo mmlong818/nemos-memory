@@ -19,6 +19,7 @@ import {
   LAYERS,
   type ClaimIndexEntry,
   type EventMetadata,
+  type EmbeddingIntegrityRecord,
   type IngestStatus,
   type Layer,
   LIFECYCLE_ALGORITHM_VERSION,
@@ -280,6 +281,118 @@ export class SqliteStorage implements Storage {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(recordId, layer, tenantId, userId, rec.scope, modelId, embedding.length, buf);
+  }
+
+  getEmbeddingMetadata(
+    tenantId: string,
+    userId: string,
+    layer: Layer,
+    recordId: string,
+  ): { modelId: string; dim: number } | null {
+    const row = this.db.prepare(`SELECT model_id, dim FROM nemos_embeddings
+      WHERE tenant_id=? AND user_id=? AND layer=? AND record_id=?`)
+      .get(tenantId, userId, layer, recordId) as { model_id: string; dim: number } | undefined;
+    return row ? { modelId: row.model_id, dim: row.dim } : null;
+  }
+
+  listArchivalIntegrityCandidates(
+    tenantId: string,
+    userId: string | undefined,
+    modelId: string | undefined,
+    dim: number | undefined,
+    limit: number,
+    filter: { activeOnly?: boolean; maxAttempts?: number } = {},
+  ): Array<{ tenantId: string; userId: string; memory: Memory }> {
+    const userClause = userId === undefined ? "" : " AND user_id=?";
+    const gapClause = modelId === undefined || dim === undefined
+      ? ""
+      : ` AND NOT EXISTS (SELECT 1 FROM nemos_embeddings e
+          WHERE e.record_id=archival.id AND e.layer='archival'
+            AND e.tenant_id=archival.tenant_id AND e.user_id=archival.user_id
+            AND e.model_id=? AND e.dim=?)`;
+    const activeClause = filter.activeOnly ? " AND (belief_state IS NULL OR belief_state='active')" : "";
+    const attemptsClause = filter.maxAttempts === undefined
+      ? ""
+      : ` AND NOT EXISTS (SELECT 1 FROM nemos_embedding_integrity i
+          WHERE i.tenant_id=archival.tenant_id AND i.user_id=archival.user_id
+            AND i.event_id=archival.id AND i.attempts>?)`;
+    const params: Array<string | number> = [tenantId];
+    if (userId !== undefined) params.push(userId);
+    if (modelId !== undefined && dim !== undefined) params.push(modelId, dim);
+    if (filter.maxAttempts !== undefined) params.push(filter.maxAttempts);
+    params.push(limit);
+    const rows = this.db.prepare(`SELECT *, user_id AS integrity_user_id FROM archival
+      WHERE tenant_id=?${userClause}${gapClause}${activeClause}${attemptsClause}
+      ORDER BY created_at ASC, id ASC LIMIT ?`).all(...params) as Array<RowMemory & { integrity_user_id: string }>;
+    return rows.map((row) => ({
+      tenantId,
+      userId: row.integrity_user_id,
+      memory: rowToMemory(row),
+    }));
+  }
+
+  countArchivalEmbeddingHealth(
+    tenantId: string,
+    userId: string | undefined,
+    modelId: string,
+    dim: number,
+  ): { total: number; healthy: number } {
+    const userClause = userId === undefined ? "" : " AND a.user_id=?";
+    const params: Array<string | number> = [modelId, dim, tenantId];
+    if (userId !== undefined) params.push(userId);
+    return this.db.prepare(`SELECT COUNT(*) AS total,
+      SUM(CASE WHEN EXISTS (SELECT 1 FROM nemos_embeddings e
+        WHERE e.record_id=a.id AND e.layer='archival'
+          AND e.tenant_id=a.tenant_id AND e.user_id=a.user_id
+          AND e.model_id=? AND e.dim=?) THEN 1 ELSE 0 END) AS healthy
+      FROM archival a WHERE a.tenant_id=?${userClause}`)
+      .get(...params) as { total: number; healthy: number };
+  }
+
+  getEmbeddingIntegrityRecord(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+  ): EmbeddingIntegrityRecord | null {
+    return (this.db.prepare(`SELECT * FROM nemos_embedding_integrity
+      WHERE tenant_id=? AND user_id=? AND event_id=?`)
+      .get(tenantId, userId, eventId) as EmbeddingIntegrityRecord | undefined) ?? null;
+  }
+
+  upsertEmbeddingIntegrityRecord(record: EmbeddingIntegrityRecord): void {
+    this.db.prepare(`INSERT INTO nemos_embedding_integrity
+      (tenant_id,user_id,event_id,status,model_id,attempts,last_error,updated_at,recovered_at,lease_owner,lease_until)
+      VALUES (@tenant_id,@user_id,@event_id,@status,@model_id,@attempts,@last_error,@updated_at,@recovered_at,@lease_owner,@lease_until)
+      ON CONFLICT(tenant_id,user_id,event_id) DO UPDATE SET
+        status=excluded.status,model_id=excluded.model_id,attempts=excluded.attempts,
+        last_error=excluded.last_error,updated_at=excluded.updated_at,recovered_at=excluded.recovered_at,
+        lease_owner=excluded.lease_owner,lease_until=excluded.lease_until`).run(record);
+  }
+
+  tryAcquireEmbeddingRepairLease(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+    owner: string,
+    leaseUntil: string,
+    now: string,
+  ): boolean {
+    this.db.prepare(`INSERT OR IGNORE INTO nemos_embedding_integrity
+      (tenant_id,user_id,event_id,status,model_id,attempts,last_error,updated_at,recovered_at,lease_owner,lease_until)
+      VALUES (?, ?, ?, 'pending', NULL, 0, NULL, ?, NULL, NULL, NULL)`)
+      .run(tenantId, userId, eventId, now);
+    const result = this.db.prepare(`UPDATE nemos_embedding_integrity
+      SET lease_owner=?,lease_until=?
+      WHERE tenant_id=? AND user_id=? AND event_id=?
+        AND (lease_owner IS NULL OR lease_until IS NULL OR lease_until<=? OR lease_owner=?)`)
+      .run(owner, leaseUntil, tenantId, userId, eventId, now, owner);
+    return result.changes === 1;
+  }
+
+  releaseEmbeddingRepairLease(tenantId: string, userId: string, eventId: string, owner: string): void {
+    this.db.prepare(`UPDATE nemos_embedding_integrity SET lease_owner=NULL,lease_until=NULL
+      WHERE tenant_id=? AND user_id=? AND event_id=? AND lease_owner=?`)
+      .run(tenantId, userId, eventId, owner);
   }
 
   getEmbeddingCheckpoint(tenantId: string, userId: string, modelId: string, contentHash: string): Float32Array | null {

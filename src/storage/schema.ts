@@ -368,6 +368,15 @@ export function applyMigrations(db: Database.Database): void {
       created_at  TEXT NOT NULL,
       PRIMARY KEY (tenant_id, user_id, model_id, content_hash)
     );
+    CREATE TABLE IF NOT EXISTS nemos_embedding_integrity (
+      tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, event_id TEXT NOT NULL,
+      status TEXT NOT NULL, model_id TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT, updated_at TEXT NOT NULL, recovered_at TEXT,
+      lease_owner TEXT, lease_until TEXT,
+      PRIMARY KEY (tenant_id, user_id, event_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_embedding_integrity_status
+      ON nemos_embedding_integrity(tenant_id, user_id, status, updated_at);
 
     CREATE TABLE IF NOT EXISTS nemos_extraction_chunk_checkpoints (
       tenant_id   TEXT NOT NULL,

@@ -7,6 +7,7 @@ import {
   type ClaimIndexEntry,
   type Domain,
   type EventMetadata,
+  type EmbeddingIntegrityRecord,
   type DomainAffinity,
   type IngestStatus,
   type Layer,
@@ -49,6 +50,7 @@ export class InMemoryStorage implements Storage {
     { vec: Float32Array; modelId: string; layer: Layer; scope: string }
   >();
   private readonly embeddingCheckpoints = new Map<string, Float32Array>();
+  private readonly embeddingIntegrity = new Map<string, EmbeddingIntegrityRecord>();
   private readonly extractionChunkCheckpoints = new Map<string, Memory[]>();
   private readonly extractionLeases = new Map<string, { owner: string; leaseUntil: string }>();
   private readonly eventMetadata = new Map<string, EventMetadata>();
@@ -121,6 +123,100 @@ export class InMemoryStorage implements Storage {
       layer,
       scope: mem.scope,
     });
+  }
+
+  getEmbeddingMetadata(
+    tenantId: string,
+    userId: string,
+    layer: Layer,
+    recordId: string,
+  ): { modelId: string; dim: number } | null {
+    const row = this.embeddings.get(`${tenantId}|${userId}|${layer}|${recordId}`);
+    return row ? { modelId: row.modelId, dim: row.vec.length } : null;
+  }
+
+  listArchivalIntegrityCandidates(
+    tenantId: string,
+    userId: string | undefined,
+    modelId: string | undefined,
+    dim: number | undefined,
+    limit: number,
+    filter: { activeOnly?: boolean; maxAttempts?: number } = {},
+  ): Array<{ tenantId: string; userId: string; memory: Memory }> {
+    const rows: Array<{ tenantId: string; userId: string; memory: Memory }> = [];
+    const events = [...this.eventMetadata.values()]
+      .filter((event) => event.tenant_id === tenantId && (userId === undefined || event.user_id === userId))
+      .sort((left, right) => left.event_seq - right.event_seq || left.event_id.localeCompare(right.event_id));
+    for (const event of events) {
+      const memory = this.data.get(this.key(tenantId, event.user_id, "archival", event.event_id));
+      if (!memory) continue;
+      if (filter.activeOnly && memory.belief_state !== undefined && memory.belief_state !== "active") continue;
+      const integrity = this.getEmbeddingIntegrityRecord(tenantId, event.user_id, event.event_id);
+      if (filter.maxAttempts !== undefined && (integrity?.attempts ?? 0) > filter.maxAttempts) continue;
+      if (modelId !== undefined && dim !== undefined) {
+        const metadata = this.getEmbeddingMetadata(tenantId, event.user_id, "archival", event.event_id);
+        if (metadata?.modelId === modelId && metadata.dim === dim) continue;
+      }
+      rows.push({ tenantId, userId: event.user_id, memory });
+      if (rows.length >= limit) break;
+    }
+    return rows;
+  }
+
+  countArchivalEmbeddingHealth(
+    tenantId: string,
+    userId: string | undefined,
+    modelId: string,
+    dim: number,
+  ): { total: number; healthy: number } {
+    const rows = this.listArchivalIntegrityCandidates(
+      tenantId, userId, undefined, undefined, Number.MAX_SAFE_INTEGER,
+    );
+    const healthy = rows.filter(({ userId: rowUserId, memory }) => {
+      const metadata = this.getEmbeddingMetadata(tenantId, rowUserId, "archival", memory.id);
+      return metadata?.modelId === modelId && metadata.dim === dim;
+    }).length;
+    return { total: rows.length, healthy };
+  }
+
+  getEmbeddingIntegrityRecord(tenantId: string, userId: string, eventId: string): EmbeddingIntegrityRecord | null {
+    return this.embeddingIntegrity.get(JSON.stringify([tenantId, userId, eventId])) ?? null;
+  }
+
+  upsertEmbeddingIntegrityRecord(record: EmbeddingIntegrityRecord): void {
+    const key = JSON.stringify([record.tenant_id, record.user_id, record.event_id]);
+    const existing = this.embeddingIntegrity.get(key);
+    this.embeddingIntegrity.set(key, { ...record, lease_owner: record.lease_owner ?? existing?.lease_owner ?? null,
+      lease_until: record.lease_until ?? existing?.lease_until ?? null });
+  }
+
+  tryAcquireEmbeddingRepairLease(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+    owner: string,
+    leaseUntil: string,
+    now: string,
+  ): boolean {
+    const key = JSON.stringify([tenantId, userId, eventId]);
+    const current = this.embeddingIntegrity.get(key);
+    if (current?.lease_owner && current.lease_owner !== owner && current.lease_until && current.lease_until > now) return false;
+    this.embeddingIntegrity.set(key, current
+      ? { ...current, lease_owner: owner, lease_until: leaseUntil }
+      : {
+          tenant_id: tenantId, user_id: userId, event_id: eventId, status: "pending",
+          model_id: null, attempts: 0, last_error: null, updated_at: now,
+          recovered_at: null, lease_owner: owner, lease_until: leaseUntil,
+        });
+    return true;
+  }
+
+  releaseEmbeddingRepairLease(tenantId: string, userId: string, eventId: string, owner: string): void {
+    const key = JSON.stringify([tenantId, userId, eventId]);
+    const current = this.embeddingIntegrity.get(key);
+    if (current?.lease_owner === owner) {
+      this.embeddingIntegrity.set(key, { ...current, lease_owner: null, lease_until: null });
+    }
   }
 
   getEmbeddingCheckpoint(tenantId: string, userId: string, modelId: string, contentHash: string): Float32Array | null {

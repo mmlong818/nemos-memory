@@ -8,6 +8,7 @@ import type {
   Domain,
   DomainAffinity,
   EventMetadata,
+  EmbeddingIntegrityRecord,
   IngestStatus,
   Layer,
   LifecycleStage,
@@ -135,6 +136,17 @@ export interface IdentityMemoryStateChange extends IdentityMemoryStateChangeInpu
   superseded: boolean;
 }
 
+export interface ArchivalIntegrityCandidate {
+  tenantId: string;
+  userId: string;
+  memory: Memory;
+}
+
+export interface EmbeddingMetadata {
+  modelId: string;
+  dim: number;
+}
+
 export interface Storage {
   /**
    * 在单个事务里执行 fn（fn 必须是同步的——SQLite 事务不能跨 await）。
@@ -151,6 +163,41 @@ export interface Storage {
     embedding: Float32Array,
     modelId: string,
   ): void;
+  getEmbeddingMetadata(
+    tenantId: string,
+    userId: string,
+    layer: Layer,
+    recordId: string,
+  ): EmbeddingMetadata | null;
+  listArchivalIntegrityCandidates(
+    tenantId: string,
+    userId: string | undefined,
+    modelId: string | undefined,
+    dim: number | undefined,
+    limit: number,
+    filter?: { activeOnly?: boolean; maxAttempts?: number },
+  ): ArchivalIntegrityCandidate[];
+  countArchivalEmbeddingHealth(
+    tenantId: string,
+    userId: string | undefined,
+    modelId: string,
+    dim: number,
+  ): { total: number; healthy: number };
+  getEmbeddingIntegrityRecord(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+  ): EmbeddingIntegrityRecord | null;
+  upsertEmbeddingIntegrityRecord(record: EmbeddingIntegrityRecord): void;
+  tryAcquireEmbeddingRepairLease(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+    owner: string,
+    leaseUntil: string,
+    now: string,
+  ): boolean;
+  releaseEmbeddingRepairLease(tenantId: string, userId: string, eventId: string, owner: string): void;
   getEmbeddingCheckpoint(
     tenantId: string,
     userId: string,

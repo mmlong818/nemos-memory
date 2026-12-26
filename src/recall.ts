@@ -278,6 +278,7 @@ export class RecallService {
     items = placeCorroborationAfterProtected(items, plan);
     items = projectOversizedItems(items, plan);
     items = applyPacketBudget(items, plan, rejected);
+    items = prioritizeDirectEvidenceOverBackground(items);
 
     const trace = this.makeTrace(plan, accepted, rejected, items, started);
     this.traces.put(trace);
@@ -1609,6 +1610,44 @@ function applyPacketBudget(items: RecallItem[], plan: QueryPlan, rejected: Recal
     tokens += itemTokens;
   }
   return selected;
+}
+
+function prioritizeDirectEvidenceOverBackground(items: RecallItem[]): RecallItem[] {
+  const output = [...items];
+  for (let index = 1; index < output.length; index += 1) {
+    if (!isDirectEvidenceItem(output[index]!)) continue;
+    let target = index;
+    while (target > 0 && isBackgroundRecallItem(output[target - 1]!)) target -= 1;
+    if (target === index) continue;
+    const [evidence] = output.splice(index, 1);
+    output.splice(target, 0, evidence!);
+  }
+  return output;
+}
+
+function isDirectEvidenceItem(item: RecallItem): boolean {
+  return item.memory.layer === "archival"
+    && item.memory.source.authoritative
+    && item.reasons.some((reason) => reason.channel === "evidence");
+}
+
+function isBackgroundRecallItem(item: RecallItem): boolean {
+  if (
+    isDirectEvidenceItem(item)
+    || memoryRepresentsUser(item.memory)
+    || isSupportedAnswerItem(item)
+  ) return false;
+  if (item.reasons.some((reason) =>
+    ["claim", "evidence", "corroboration"].includes(reason.channel))) return false;
+  if (item.memory.type === "reference" || item.memory.layer === "procedural") return true;
+  return item.reasons.length > 0 && item.reasons.every((reason) =>
+    ["related", "recent", "domain"].includes(reason.channel));
+}
+
+function isSupportedAnswerItem(item: RecallItem): boolean {
+  if (item.memory.layer === "archival" || item.memory.layer === "procedural") return false;
+  const hasSource = Boolean(item.memory.archival_ref) || (item.memory.source_event_ids?.length ?? 0) > 0;
+  return hasSource && hasDirectRetrievalReason(item);
 }
 
 function estimateTokens(items: RecallItem[]): number {

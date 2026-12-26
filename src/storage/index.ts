@@ -11,6 +11,8 @@ import type { Storage } from "./types.js";
 export type {
   Storage,
   StorageNamespace,
+  ArchivalIntegrityCandidate,
+  EmbeddingMetadata,
   IdentityMemoryStateChange,
   IdentityMemoryStateChangeInput,
   IngestQueueRow,

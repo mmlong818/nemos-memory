@@ -8,7 +8,7 @@ Nemos Memory 面向 AI 助理、Agent、陪伴应用和个人知识工具。它�
 
 项目以嵌入式 TypeScript SDK 交付，默认数据存储为本机 SQLite。应用可以直接接入，不需要另行部署向量数据库或记忆服务器。
 
-> 当前本地源码版本：`0.7.5-alpha.24`。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。alpha.24 对组合型查询增加保守、有界的一跳补证：仅当高置信头部结果与独立事件至少共享两个强特异实体且上下文一致时，才补入相关记忆。单事件关系查询仅在第二条直接来源独立陈述同一非重复事实，并同时满足动作一致、强实体组合、事件时间兼容和否定一致时保留复证。补证复用本地索引，继续受既有可见性、scope、敏感、生命周期、置信度、时间、结果数和 token 预算约束，不新增模型请求；泛化或单名关联、无关动作、不兼容时间、同事件记录、否定不一致、重复和跨用户候选均被排除，原始头部结果和高质量证据保持优先。该包保持 `private`。
+> 当前本地源码版本：`0.7.5-alpha.25`，尚未发布。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。alpha.25 为归档向量增加持久化完整性状态：向量写入失败时生命周期明确降级而不是假完成；SDK 可按租户或用户检查健康度，并有界修复缺失向量。构造 `Nemos` 时默认启动有限恢复，已健康向量不会重复计算或重写，修复不重跑抽取，也不会跨用户处理或复活失效记录。该包保持 `private`。
 
 长内容分块抽取的 `features.extractionConcurrency` 默认值为 `3`。使用自定义模型函数时，该函数需要支持并发调用；如果函数内部使用共享可变状态，请将 `extractionConcurrency` 设为 `1`，恢复串行抽取。
 
@@ -58,7 +58,7 @@ Nemos Memory 围绕这些问题设计。它把“发生过的内容”和“系�
 
 ## 正式评测
 
-`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.24` 源码尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
+`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.25` 源码尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
 
 | 产品 | 总准确率 | 六类任务平均 | 拒答准确率 | 端到端耗时 P50 |
 |---|---:|---:|---:|---:|
@@ -140,6 +140,36 @@ await nemos.close();
 
 Embedding 可选。未配置时仍可使用结构化、全文和时间检索。全文检索对中日文做了分词（Node 内置 `Intl.Segmenter`，无额外依赖），搜「验收」能命中「交付验收标准」。旧库首次打开时会自动重建一次 FTS 索引。
 
+### 归档向量完整性
+
+`checkEmbeddingIntegrity()` 与 `repairEmbeddingIntegrity()` 只检查 `archival` 记录的向量，不扫描或重写派生记忆。检查以当前 embedding provider 的 `modelId` 和维度为准：向量缺失或元数据不匹配会报告为 `degraded`；没有 embedding provider 时报告为 `disabled`。非活动归档可以被报告，但不会被修复。
+
+```typescript
+const nemos = new Nemos({
+  storage: { type: "sqlite", path: "./nemos.db" },
+  llm: llmConfig,
+  embedding: embeddingConfig,
+  features: {
+    integrity: {
+      autoRepair: false,
+      maxAutoRepairAttempts: 0,
+      startupRepairLimit: 25,
+      repairLimit: 25,
+    },
+  },
+});
+
+const memory = nemos.forUser(authenticatedUserId);
+const report = memory.checkEmbeddingIntegrity({ limit: 25 });
+const repaired = await memory.repairEmbeddingIntegrity({ limit: 25 });
+```
+
+`memory` 上的方法只作用于当前 tenant/user 命名空间；`nemos` 上的同名方法作用于当前配置的整个 tenant。`checkEmbeddingIntegrity()` 本身只读，但 SDK 默认会在构造时启动有界自动修复；需要保证打开数据库后只检查不修复时，应在构造配置中设置 `features.integrity.autoRepair: false`。`maxAutoRepairAttempts: 0` 也会关闭启动自动重试，但不会禁用显式的 `repairEmbeddingIntegrity()`。
+
+`startupRepairLimit` 和 `repairLimit` 默认都是 25。`limit` 必须是正整数；超过 100 时按 100 执行。有 embedding provider 时，检查会汇总当前命名空间中的全部归档（包括非活动归档），因此 `checked` 可以大于 `limit`；`limit` 只限制返回的缺口详情和本次尝试修复的实际向量缺口数。SQLite 按归档 `created_at`、ID 的稳定顺序处理缺口，内存存储按事件序号、事件 ID 处理；健康旧记录不会占用限额，也不会让后续缺口饿死。没有 provider 时无法判定向量匹配，`limit` 限制报告为 `disabled` 的归档候选数。完整性状态和修复租约以 `tenantId + userId + eventId` 为键；SQLite 持久化租约会阻止并发 SDK 实例重复计算同一缺口。修复候选仅包含活动归档，并且只为缺失或当前 provider 模型/维度不匹配的候选生成向量；修复不重跑 LLM 抽取，也不改写或计入已经匹配的健康向量。`embedding: { provider: "none" }` 时，全文、结构化和时间检索仍可用。
+
+完整性检查和自愈当前只覆盖 `archival`。正常抽取链路会在发布派生记录前完成带检查点的派生向量准备；显式写入的非归档结构化记忆仍沿用既有 best-effort 向量行为，不在本轮扫描与自动修复范围内。
+
 ## 多用户接入与数据边界
 
 在多用户平台中，先由宿主应用完成认证和租户授权，再把服务端确认的稳定 `userId` 和 `tenantId` 传给 SDK。不要直接信任客户端提交的这两个标识。`tenantId` 在 `Nemos` 配置中设置，认证后的 `userId` 传给 `forUser()`：
@@ -172,6 +202,8 @@ const memory = nemos.forUser(authenticatedUserId);
 | `forget(memoryId)` | 删除允许删除的非原始派生记忆及相关索引；不删除 `archival` 原始证据 |
 | `export(format)` | 导出 JSON-LD 或 Markdown |
 | `explainRecall(traceId)` | 查看召回通道、过滤和排序依据 |
+| `checkEmbeddingIntegrity(options)` | 只读检查当前用户的归档向量健康状态 |
+| `repairEmbeddingIntegrity(options)` | 有界修复当前用户缺失或不匹配的归档向量 |
 
 ## 文档与开发
 

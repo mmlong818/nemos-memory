@@ -26,18 +26,23 @@ import type { ReflectResult } from "./reflect.js";
 import type { Storage, StorylineQuery } from "./storage.js";
 import type { NemosWorker } from "./queue.js";
 import type { LifecycleOrchestrator } from "./lifecycle.js";
+import type { EmbeddingIntegrityManager } from "./integrity.js";
 import {
   LAYERS,
   LIFECYCLE_ALGORITHM_VERSION,
   SCHEMA_VERSION,
   type ContextOptions,
   type CorrectionInput,
+  type EmbeddingIntegrityRepairOptions,
+  type EmbeddingIntegrityRepairResult,
+  type EmbeddingIntegrityReport,
   type IdentityOperation,
   type IngestHandle,
   type IngestOptions,
   type IngestResult,
   type IngestStatusInfo,
   type Layer,
+  type LifecycleStatusInfo,
   type ListOptions,
   type LLMProvider,
   type LogLevel,
@@ -89,6 +94,7 @@ export class UserMemory {
     private readonly worker: NemosWorker,
     private readonly lifecycle: LifecycleOrchestrator,
     private readonly recallTraces: RecallTraceStore,
+    private readonly integrity: EmbeddingIntegrityManager,
   ) {}
 
   // ===========================================================================
@@ -940,6 +946,30 @@ export class UserMemory {
     return this.storage.listColdByUser(this.tenantId, this.userId);
   }
 
+  /** Read-only archival embedding health for this tenant/user namespace. */
+  checkEmbeddingIntegrity(options?: EmbeddingIntegrityRepairOptions): EmbeddingIntegrityReport {
+    return this.integrity.check(this.tenantId, this.userId, options);
+  }
+
+  /** Explicit bounded archival embedding repair for this tenant/user namespace. */
+  repairEmbeddingIntegrity(options?: EmbeddingIntegrityRepairOptions): Promise<EmbeddingIntegrityRepairResult> {
+    return this.integrity.repair(this.tenantId, this.userId, options);
+  }
+
+  /** Lifecycle status constrained to this user namespace. */
+  getLifecycleStatus(eventId: string): LifecycleStatusInfo | null {
+    const status = this.lifecycle.status(eventId);
+    if (!status || status.event.tenant_id !== this.tenantId || status.event.user_id !== this.userId) return null;
+    const integrityState = this.integrity.stateForEvent(this.tenantId, this.userId, eventId);
+    if (!integrityState) return status;
+    return {
+      ...status,
+      integrity_state: integrityState,
+      completed: status.completed && integrityState !== "degraded",
+      failed: status.failed || integrityState === "degraded",
+    };
+  }
+
   /** v0.4：取消 cold 标（用户主动「这条还有用」）。 */
   async clearCold(memoryId: string): Promise<void> {
     for (const layer of LAYERS) {
@@ -958,6 +988,10 @@ export class UserMemory {
   // ===========================================================================
 
   private async maybeEmbed(m: Memory): Promise<void> {
+    if (m.layer === "archival") {
+      await this.integrity.recordArchival(this.tenantId, this.userId, m);
+      return;
+    }
     if (!this.embedding) return;
     try {
       const vec = await this.embedding.embed(m.content);

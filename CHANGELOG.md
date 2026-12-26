@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.5-alpha.25
+
+This is the current local source version and has not been published. No benchmark result or performance claim is attached to it.
+
+- Added archival-vector integrity state keyed by tenant, user, and event so a failed write is explicitly degraded without sharing state across users; the integrity APIs do not inspect derived-memory vectors.
+- Added read-only `checkEmbeddingIntegrity()` and explicit bounded `repairEmbeddingIntegrity()` APIs at tenant and tenant/user scope. Checks summarize the full archival namespace while bounding returned gap details; repair enumerates only active archival records with a missing vector or current-provider model/dimension mismatch, without re-running extraction or rewriting or counting matching healthy vectors.
+- Added bounded startup repair when an embedding provider is configured. `autoRepair: false` disables startup repair, and `maxAutoRepairAttempts: 0` disables automatic startup retries; neither setting disables an explicit manual repair call.
+- Defined candidate limits over actual missing or model/dimension-mismatched archival vectors, capped at 100, so healthy old records cannot starve a later gap; SQLite orders gaps by archival creation time and ID, while in-memory storage uses event sequence and event ID.
+- Kept repair inside the original tenant/user namespace, skipped inactive or missing archival records, and added a persisted SQLite lease to prevent concurrent SDK instances from embedding the same gap twice.
+
 ## 0.7.5-alpha.24
 
 - Added conservative, bounded one-hop corroboration for compositional recall using strong specific entity pairs, independent source events, and compatible context.

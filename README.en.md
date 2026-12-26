@@ -8,7 +8,7 @@ Nemos Memory is built for AI assistants, agents, companion applications, and per
 
 It ships as an embedded TypeScript SDK backed by local SQLite. Applications can integrate it without deploying a separate vector database or memory server.
 
-> Current local source version: `0.7.5-alpha.24`. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. For compositional queries, alpha.24 can conservatively add a bounded one-hop corroborating memory when a high-confidence head result and an independent event share at least two specific entities plus compatible context. A single-event relation may retain a second direct source only when it independently states the same non-duplicate fact with a matching action, strong entity combination, compatible event time, and polarity. Supplementation reuses local indexes, remains inside the existing visibility, scope, sensitivity, lifecycle, confidence, time, result-count, and token filters, and makes no additional model request. Generic or single-name links, unrelated actions, incompatible times, same-event records, polarity mismatches, duplicates, and cross-user candidates are excluded; existing head results and high-quality evidence keep priority. The package remains `private`.
+> Current local source version: `0.7.5-alpha.25`; it has not been published. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Alpha.25 persists archival-vector integrity state: a failed vector write is explicitly degraded instead of appearing complete. The SDK can check health per tenant or user and perform bounded repair. Construction of `Nemos` starts bounded recovery by default; healthy vectors are not embedded or rewritten again, extraction is not repeated, and repair neither crosses users nor revives inactive records. The package remains `private`.
 
 `features.extractionConcurrency` defaults to `3` for long-content chunk extraction. A custom model function must support concurrent calls; if it uses shared mutable state internally, set `extractionConcurrency` to `1` to restore serial extraction.
 
@@ -58,7 +58,7 @@ A new fact value does not erase the old record. Nemos Memory retains history and
 
 ## Formal evaluation
 
-`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current `0.7.5-alpha.24` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
+`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current `0.7.5-alpha.25` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
 
 | Product | Overall accuracy | Six-task macro average | Abstention accuracy | End-to-end P50 |
 |---|---:|---:|---:|---:|
@@ -140,6 +140,36 @@ If you omit `llm.model`, the defaults are `claude-fable-5-2` for Anthropic, `gpt
 
 Embeddings are optional. Structured, full-text, and temporal retrieval remain available without them. Full-text search segments Chinese and Japanese text with Node's built-in `Intl.Segmenter` (no extra dependency), so "验收" matches "交付验收标准". Existing databases rebuild their FTS index once on first open.
 
+### Archival embedding integrity
+
+`checkEmbeddingIntegrity()` and `repairEmbeddingIntegrity()` inspect vectors for `archival` records only; they do not scan or rewrite derived memories. Health is evaluated against the current embedding provider's `modelId` and dimension. A missing vector or metadata mismatch is reported as `degraded`; no embedding provider is reported as `disabled`. Inactive archival records may be reported but are not repaired.
+
+```typescript
+const nemos = new Nemos({
+  storage: { type: "sqlite", path: "./nemos.db" },
+  llm: llmConfig,
+  embedding: embeddingConfig,
+  features: {
+    integrity: {
+      autoRepair: false,
+      maxAutoRepairAttempts: 0,
+      startupRepairLimit: 25,
+      repairLimit: 25,
+    },
+  },
+});
+
+const memory = nemos.forUser(authenticatedUserId);
+const report = memory.checkEmbeddingIntegrity({ limit: 25 });
+const repaired = await memory.repairEmbeddingIntegrity({ limit: 25 });
+```
+
+Methods on `memory` are limited to the current tenant/user namespace. The same methods on `nemos` cover the configured tenant. `checkEmbeddingIntegrity()` itself is read-only, but the SDK starts bounded automatic repair during construction by default. Set `features.integrity.autoRepair: false` before opening the database when the process must inspect without startup repair. `maxAutoRepairAttempts: 0` also disables automatic startup retries; it does not disable an explicit `repairEmbeddingIntegrity()` call.
+
+`startupRepairLimit` and `repairLimit` both default to 25. A `limit` must be a positive integer; values above 100 run as 100. With an embedding provider, a check summarizes every archival record in the namespace, including inactive records, so `checked` can exceed `limit`; the limit bounds only returned gap details and actual vector gaps attempted by that repair call. SQLite processes gaps in stable archival `created_at` and ID order, while in-memory storage uses event sequence and event ID. Healthy old records do not consume the limit or starve a later gap. Without a provider, vector compatibility cannot be evaluated and `limit` bounds the archival candidates reported as `disabled`. Integrity state and repair leases are keyed by `tenantId + userId + eventId`; the persisted SQLite lease prevents concurrent SDK instances from embedding the same gap twice. Repair candidates are active archival records only, and vectors are generated only when missing or mismatched with the current provider model/dimension. Repair does not rerun LLM extraction and neither rewrites nor counts matching healthy vectors. With `embedding: { provider: "none" }`, full-text, structured, and temporal retrieval remain available.
+
+Integrity checking and self-repair currently cover `archival` records only. The normal extraction path prepares checkpointed derived vectors before publishing derived records. Explicit non-archival structured writes retain the existing best-effort vector behavior and remain outside this scan and automatic-repair scope.
+
 ## Multi-user integration and data boundaries
 
 In a multi-user platform, authenticate the caller and authorize tenant membership in the host application first. Pass only the stable `userId` and `tenantId` established by that trusted server-side context; do not trust either identifier directly from a client request. Set `tenantId` on `Nemos` and pass the authenticated `userId` to `forUser()`:
@@ -172,6 +202,8 @@ const memory = nemos.forUser(authenticatedUserId);
 | `forget(memoryId)` | Remove deletable non-archival derived memory and related indexes; preserve `archival` source evidence |
 | `export(format)` | Export JSON-LD or Markdown |
 | `explainRecall(traceId)` | Inspect recall channels, filtering, and ranking |
+| `checkEmbeddingIntegrity(options)` | Read archival-vector health for the current user |
+| `repairEmbeddingIntegrity(options)` | Bounded repair of missing or mismatched archival vectors for the current user |
 
 ## Documentation and development
 

@@ -552,6 +552,54 @@ export interface WorkerConfig {
   analyzingLeaseMs?: number;
 }
 
+export type EmbeddingIntegrityState = "healthy" | "degraded" | "disabled";
+
+export interface EmbeddingIntegrityIssue {
+  event_id: string;
+  user_id: string;
+  state: Exclude<EmbeddingIntegrityState, "healthy">;
+  attempts: number;
+  last_error: string | null;
+  updated_at: string;
+}
+
+export interface EmbeddingIntegrityReport {
+  tenant_id: string;
+  user_id?: string;
+  state: EmbeddingIntegrityState;
+  checked: number;
+  healthy: number;
+  degraded: number;
+  disabled: number;
+  truncated: boolean;
+  issues: EmbeddingIntegrityIssue[];
+}
+
+export interface EmbeddingIntegrityRepairOptions {
+  /** Maximum archival records examined by this call. Clamped to 1..100. */
+  limit?: number;
+}
+
+export interface EmbeddingIntegrityRepairResult extends EmbeddingIntegrityReport {
+  repaired: number;
+  already_healthy: number;
+  failed: number;
+}
+
+export interface EmbeddingIntegrityRecord {
+  tenant_id: string;
+  user_id: string;
+  event_id: string;
+  status: "pending" | "running" | "healthy" | "degraded" | "disabled";
+  model_id: string | null;
+  attempts: number;
+  last_error: string | null;
+  updated_at: string;
+  recovered_at: string | null;
+  lease_owner: string | null;
+  lease_until: string | null;
+}
+
 export interface VerificationStats {
   pass_a_count: number;
   pass_b_count: number;
@@ -1108,6 +1156,17 @@ export interface NemosConfig {
       /** 'semantic' 模式下候选最低 cosine 相似度（与任一近期 episodic）。默认 0.30。 */
       minCosine?: number;
     };
+    /** Archival embedding health and bounded restart recovery. */
+    integrity?: {
+      /** Recover degraded or missing archival vectors when the SDK opens. Default true. */
+      autoRepair?: boolean;
+      /** Automatic attempts per archival record. Set to 0 for strict no-retry behavior. Default 1. */
+      maxAutoRepairAttempts?: number;
+      /** Maximum archival records examined during startup recovery. Default 25, maximum 100. */
+      startupRepairLimit?: number;
+      /** Default maximum examined by an explicit repair call. Default 25, maximum 100. */
+      repairLimit?: number;
+    };
   };
   /** v0.3：worker 配置；不传 = 默认 long-running 模式。 */
   worker?: WorkerConfig;
@@ -1115,7 +1174,8 @@ export interface NemosConfig {
 }
 
 export const LIFECYCLE_ALGORITHM_VERSION = "0.7.1-alpha.1";
-export const RECALL_ALGORITHM_VERSION = "0.7.5-alpha.24";
+export const RECALL_ALGORITHM_VERSION = "0.7.5-alpha.25";
+export const INTEGRITY_ALGORITHM_VERSION = "0.7.5-alpha.25";
 
 export type LifecycleStage = "append" | "extract" | "persist" | "link" | "schedule" | "complete";
 export type LifecycleStageStatus = "running" | "completed" | "skipped" | "failed";
@@ -1162,6 +1222,7 @@ export interface LifecycleStatusInfo {
   stages: LifecycleStageRecord[];
   completed: boolean;
   failed: boolean;
+  integrity_state?: EmbeddingIntegrityState;
 }
 
 export const SCHEMA_VERSION = "0.7";
