@@ -27,6 +27,7 @@ const DEFAULT_MIN_SCORE = 1 / (RRF_K + 50);
 const CHANNEL_WEIGHTS: Record<RecallChannel, number> = {
   claim: 1.6,
   evidence: 1.4,
+  corroboration: 0.9,
   fts: 1,
   embedding: 1,
   entity: 1.25,
@@ -248,6 +249,13 @@ export class RecallService {
       }
     }
 
+    if (plan.include_related && items.length > 0 && isCompositionalQuery(plan.query)) {
+      const corroboration = await this.runChannel("corroboration", () =>
+        this.corroboratingCandidates(items, plan, recallOptions, rejected));
+      accepted.push(corroboration);
+      items = mergeCorroboratingCandidates(items, corroboration.memories, plan);
+    }
+
     if (plan.include_evidence && (isCompositionalQuery(plan.query) || !hasTargetClaim(items, plan))) {
       const evidence = await this.runChannel("evidence", () =>
         this.evidenceCandidates(plan, recallOptions, queryVector ?? undefined));
@@ -267,6 +275,7 @@ export class RecallService {
     items = filterPersonalCompositionalNoise(items, plan, rejected);
     items = enforceSingleEventRelationIntegrity(items, plan, rejected);
     items = this.prioritizeExplicitUpdates(items, plan);
+    items = placeCorroborationAfterProtected(items, plan);
     items = projectOversizedItems(items, plan);
     items = applyPacketBudget(items, plan, rejected);
 
@@ -463,6 +472,90 @@ export class RecallService {
       frontier = next;
     }
     return memories;
+  }
+  private corroboratingCandidates(
+    items: RecallItem[],
+    plan: QueryPlan,
+    options: RecallOptions,
+    rejected: RecallRejection[],
+  ): Memory[] {
+    if (isSingleEventRelationQuery(plan.query)) return [];
+    const heads = items
+      .slice(0, Math.min(5, items.length))
+      .map((item, index) => ({ item, index, entities: strongSpecificEntities(item.memory.entities) }))
+      .filter(({ item, index, entities }) =>
+        entities.length >= 2 && isHighConfidenceSupportSeed(item, index, plan));
+    if (heads.length === 0) return [];
+
+    const existingIds = new Set(items.map((item) => item.memory.id));
+    const scope = plan.scopes.length === 1 ? plan.scopes[0] : undefined;
+    const lookupLimit = Math.min(12, plan.max_candidates_per_channel);
+    const ranked = new Map<string, {
+      memory: Memory;
+      entityMatches: number;
+      contextScore: number;
+      seedRank: number;
+    }>();
+
+    for (const { item: seed, index: seedRank, entities } of heads) {
+      const matches = new Map<string, { memory: Memory; entities: Set<string> }>();
+      for (const entity of entities.slice(0, 4)) {
+        for (const memory of this.options.storage.findByEntity(
+          this.options.tenantId,
+          this.options.userId,
+          entity.raw,
+          { scope, topK: lookupLimit, excludeId: seed.memory.id },
+        )) {
+          if (existingIds.has(memory.id)) continue;
+          const entry = matches.get(memory.id) ?? { memory, entities: new Set<string>() };
+          entry.entities.add(entity.normalized);
+          matches.set(memory.id, entry);
+        }
+      }
+
+      for (const { memory, entities: sharedEntities } of matches.values()) {
+        if (sharedEntities.size < 2) continue;
+        const reason = admissionFailure(memory, plan, options);
+        if (reason) {
+          rejected.push({ memory_id: memory.id, reason });
+          continue;
+        }
+        if (!hasIndependentSourceEvent(seed.memory, memory)) continue;
+        if (comparableEvidenceText(seed.memory.content) === comparableEvidenceText(memory.content)) continue;
+        if (!hasCompatibleNegation(seed.memory.content, memory.content, plan.query)) continue;
+        if (prefersUserEvidence(plan.query)
+          && !memory.source.authoritative
+          && !memoryRepresentsUser(memory)) continue;
+        if (["low", "conflict"].includes(memory.source.confidence ?? "")) continue;
+        const contextScore = corroborationContextScore(seed.memory, memory, plan, sharedEntities);
+        if (contextScore < 2) continue;
+        const current = ranked.get(memory.id);
+        const candidate = {
+          memory,
+          entityMatches: sharedEntities.size,
+          contextScore,
+          seedRank,
+        };
+        if (!current
+          || candidate.entityMatches > current.entityMatches
+          || (candidate.entityMatches === current.entityMatches && candidate.contextScore > current.contextScore)
+          || (candidate.entityMatches === current.entityMatches
+            && candidate.contextScore === current.contextScore
+            && candidate.seedRank < current.seedRank)) {
+          ranked.set(memory.id, candidate);
+        }
+      }
+    }
+
+    const limit = Math.min(4, Math.max(1, Math.floor(plan.max_results / 3)));
+    return [...ranked.values()]
+      .sort((left, right) =>
+        right.entityMatches - left.entityMatches
+          || right.contextScore - left.contextScore
+          || left.seedRank - right.seedRank
+          || effectiveTime(right.memory).localeCompare(effectiveTime(left.memory)))
+      .slice(0, limit)
+      .map((entry) => entry.memory);
   }
   private prioritizeExplicitUpdates(items: RecallItem[], plan: QueryPlan): RecallItem[] {
     if (plan.include_historical || (plan.intent !== "current_fact" && !/还要|还会|是否还|仍然|依然|anymore|still\b/i.test(plan.query))) return items;
@@ -937,7 +1030,15 @@ function enforceSingleEventRelationIntegrity(
     const coverage = terms.filter((term) => searchable.includes(term)).length;
     return { sourceId, group, score: coverage * 100 + group.reduce((sum, item) => sum + item.score, 0) };
   }).sort((left, right) => right.score - left.score);
-  const selected = new Set(rankedGroups[0]!.group.map((item) => item.memory.id));
+  const selectedGroup = rankedGroups[0]!.group;
+  const selected = new Set(selectedGroup.map((item) => item.memory.id));
+  for (const { group } of rankedGroups.slice(1)) {
+    for (const item of group) {
+      if (selectedGroup.some((anchor) => isStrictIndependentFactCorroboration(anchor, item, plan))) {
+        selected.add(item.memory.id);
+      }
+    }
+  }
   for (const item of items) {
     if (!selected.has(item.memory.id)) {
       rejected.push({ memory_id: item.memory.id, reason: "cross_event_relation" });
@@ -949,7 +1050,99 @@ function enforceSingleEventRelationIntegrity(
 function isSingleEventRelationQuery(query: string): boolean {
   return !isCompositionalQuery(query)
     && prefersUserEvidence(query)
-    && /\b(?:at which|which|what|where)\b.{0,120}\b(?:did i|i (?:presented|visited|attended|bought|used|met|worked|stayed))\b/i.test(query);
+    && (
+      /\b(?:at which|which|what|where)\b.{0,120}\b(?:did i|i (?:presented|visited|attended|bought|used|met|worked|stayed))\b/i.test(query)
+      || /(?:哪|什么).{0,80}我.{0,30}(?:清洗|清洁|买|购买|参加|出席|参观|去|使用|穿|修理|维修)/u.test(query)
+      || /我.{0,40}(?:清洗|清洁|买|购买|参加|出席|参观|去|使用|穿|修理|维修).{0,80}(?:哪|什么)/u.test(query)
+    );
+}
+
+const FACT_ENTITY_STOP_WORDS = new Set([
+  "after", "again", "around", "been", "clean", "cleaned", "cleaning", "did", "finally", "from",
+  "got", "have", "last", "month", "pair", "that", "them", "these", "this", "those", "weeks",
+  "with", "which", "我的", "哪个", "哪些", "上个", "上月", "这个", "那双", "清洗", "清洁",
+]);
+
+function isStrictIndependentFactCorroboration(
+  anchor: RecallItem,
+  candidate: RecallItem,
+  plan: QueryPlan,
+): boolean {
+  if (anchor.memory.layer === "archival" || candidate.memory.layer === "archival") return false;
+  if (!hasDirectRetrievalReason(anchor) || !hasDirectRetrievalReason(candidate)) return false;
+  if (!hasIndependentSourceEvent(anchor.memory, candidate.memory)) return false;
+  if (comparableEvidenceText(anchor.memory.content) === comparableEvidenceText(candidate.memory.content)) return false;
+  if (!hasCompatibleNegation(anchor.memory.content, candidate.memory.content, plan.query)) return false;
+  if (!hasCompatibleFactTime(anchor.memory, candidate.memory)) return false;
+  if (!hasStrongFactEntityCombination(anchor.memory, candidate.memory)) return false;
+
+  const queryActions = factActionRelations(plan.query);
+  const anchorActions = factActionRelations(anchor.memory.content);
+  const candidateActions = factActionRelations(candidate.memory.content);
+  return [...queryActions].some((action) =>
+    anchorActions.has(action) && candidateActions.has(action));
+}
+
+function hasDirectRetrievalReason(item: RecallItem): boolean {
+  return item.reasons.some((reason) =>
+    ["claim", "evidence", "fts", "embedding", "entity", "time"].includes(reason.channel));
+}
+
+function factActionRelations(value: string): Set<string> {
+  const actions = new Set<string>();
+  const patterns: Array<[string, RegExp]> = [
+    ["clean", /\b(?:clean|cleaned|cleaning|washed|washing|wiped|wiping)\b|清洗|清洁|洗了|擦洗|擦拭/iu],
+    ["buy", /\b(?:bought|buy|purchased|ordered)\b|购买|买了|下单/iu],
+    ["attend", /\b(?:attend|attended|participated|volunteered)\b|参加|出席|志愿/iu],
+    ["visit", /\b(?:visit|visited|went to|traveled to)\b|参观|去过|去了|前往/iu],
+    ["pay", /\b(?:paid|pay|spent|cost)\b|支付|花费|花了|付款/iu],
+    ["repair", /\b(?:fixed|repair|repaired|serviced)\b|修理|维修|修了/iu],
+    ["submit", /\b(?:submitted|filed|sent)\b|提交|递交|发送/iu],
+    ["use", /\b(?:used|use|wore|wearing)\b|使用|用了|穿了|佩戴/iu],
+  ];
+  for (const [action, pattern] of patterns) if (pattern.test(value)) actions.add(action);
+  return actions;
+}
+
+function hasStrongFactEntityCombination(left: Memory, right: Memory): boolean {
+  const leftStored = new Set(strongSpecificEntities(left.entities).map((entity) => entity.normalized));
+  const rightStored = new Set(strongSpecificEntities(right.entities).map((entity) => entity.normalized));
+  const sharedStored = [...leftStored].filter((entity) => rightStored.has(entity));
+  if (sharedStored.length >= 2) return true;
+
+  const leftTerms = new Set(specificFactTerms(left.content));
+  const rightTerms = new Set(specificFactTerms(right.content));
+  const sharedTerms = [...leftTerms].filter((term) => rightTerms.has(term));
+  if (sharedTerms.length < 3) return false;
+  const leftNamed = namedFactTerms(left.content);
+  const rightNamed = namedFactTerms(right.content);
+  return [...leftNamed].some((term) => rightNamed.has(term) && sharedTerms.includes(term));
+}
+
+function specificFactTerms(value: string): string[] {
+  return unique((value.normalize("NFKC").toLocaleLowerCase().match(/[a-z0-9][a-z0-9'-]{2,}|\p{Script=Han}{2,}/gu) ?? [])
+    .map((term) => normalizeEvidenceTerm(term))
+    .filter((term) => !FACT_ENTITY_STOP_WORDS.has(term)));
+}
+
+function namedFactTerms(value: string): Set<string> {
+  const terms = value.match(/\b[A-Z][A-Za-z0-9'-]{2,}\b/g) ?? [];
+  return new Set(terms
+    .map((term) => normalizeEvidenceTerm(term))
+    .filter((term) => !FACT_ENTITY_STOP_WORDS.has(term) && !/^(?:last|the|user|assistant)$/.test(term)));
+}
+
+function hasCompatibleFactTime(left: Memory, right: Memory): boolean {
+  const leftValue = left.event_at ?? left.valid_at;
+  const rightValue = right.event_at ?? right.valid_at;
+  if (!leftValue || !rightValue) return false;
+  const leftMonth = leftValue.match(/^(\d{4}-\d{2})/)?.[1];
+  const rightMonth = rightValue.match(/^(\d{4}-\d{2})/)?.[1];
+  if (!leftMonth || leftMonth !== rightMonth) return false;
+  const leftDay = leftValue.match(/^\d{4}-\d{2}-(\d{2})/)?.[1];
+  const rightDay = rightValue.match(/^\d{4}-\d{2}-(\d{2})/)?.[1];
+  if (!leftDay || !rightDay) return true;
+  return Math.abs(Number(leftDay) - Number(rightDay)) <= 7;
 }
 function memoryRepresentsUser(memory: Memory): boolean {
   if (memory.utterance_mode && memory.utterance_mode !== "literal") return false;
@@ -1086,6 +1279,164 @@ function rankEvidenceCandidates(semantic: Memory[], lexical: Memory[]): Memory[]
     .map((entry) => entry.memory);
 }
 
+interface StrongEntity {
+  raw: string;
+  normalized: string;
+}
+
+const GENERIC_ENTITY_TERMS = new Set([
+  "assistant", "company", "customer", "document", "event", "family", "friend", "hotel",
+  "meeting", "memory", "person", "product", "project", "restaurant", "school", "team", "trip",
+  "user", "work", "公司", "会议", "产品", "人物", "团队", "学校", "客户", "文档", "朋友", "用户",
+  "记忆", "酒店", "项目", "餐厅",
+]);
+
+function strongSpecificEntities(entities: string[] | undefined): StrongEntity[] {
+  const seen = new Set<string>();
+  const output: StrongEntity[] = [];
+  for (const raw of entities ?? []) {
+    const normalized = raw.normalize("NFKC").toLocaleLowerCase()
+      .replace(/^[\s\p{P}\p{S}]+|[\s\p{P}\p{S}]+$/gu, "")
+      .replace(/\s+/g, " ");
+    if (!normalized || seen.has(normalized) || GENERIC_ENTITY_TERMS.has(normalized)) continue;
+    if (/^\d+(?:[.,:/-]\d+)*$/.test(normalized)) continue;
+    const letters = normalized.replace(/[^\p{L}\p{N}]/gu, "");
+    const hasHan = /\p{Script=Han}/u.test(letters);
+    if (hasHan ? [...letters].length < 2 : letters.length < 3) continue;
+    seen.add(normalized);
+    output.push({ raw, normalized });
+  }
+  return output;
+}
+
+function isHighConfidenceSupportSeed(item: RecallItem, index: number, plan: QueryPlan): boolean {
+  const directChannels = new Set(item.reasons
+    .map((reason) => reason.channel)
+    .filter((channel) => !["related", "domain", "corroboration"].includes(channel)));
+  if (directChannels.has("claim") || directChannels.size >= 2) return true;
+  if (item.memory.evidence_coverage === "corroborated" || item.memory.evidence_coverage === "supported") {
+    return true;
+  }
+  if (index >= 2) return false;
+  const terms = contextualRecallTerms(plan.query);
+  const content = item.memory.content.toLocaleLowerCase();
+  if (terms.filter((term) => content.includes(term)).length >= 2) return true;
+  const queryPairs = cjkPairs(plan.query);
+  const contentPairs = new Set(cjkPairs(item.memory.content));
+  return queryPairs.filter((pair) => contentPairs.has(pair)).length >= 2;
+}
+
+function cjkPairs(value: string): string[] {
+  const output: string[] = [];
+  for (const run of value.match(/\p{Script=Han}{2,}/gu) ?? []) {
+    const chars = [...run];
+    for (let index = 0; index + 1 < chars.length; index += 1) {
+      output.push(chars[index]! + chars[index + 1]!);
+    }
+  }
+  return unique(output);
+}
+
+function contextualRecallTerms(value: string): string[] {
+  const generic = new Set([
+    "all", "and", "did", "for", "from", "how", "many", "much", "the", "total", "what", "when",
+    "where", "which", "with", "多少", "如何", "总共", "什么", "哪些", "哪里", "以及",
+  ]);
+  return unique(memorySearchTokens(evidenceLexicalQuery(value))
+    .map((term) => normalizeEvidenceTerm(term))
+    .filter((term) => term.length >= 2 && !generic.has(term)));
+}
+
+function memorySourceEvents(memory: Memory): Set<string> {
+  if (memory.layer === "archival") return new Set([memory.id]);
+  const ids = unique([
+    ...(memory.archival_ref ? [memory.archival_ref] : []),
+    ...(memory.source_event_ids ?? []),
+  ]);
+  return new Set(ids.length > 0 ? ids : [memory.id]);
+}
+
+function hasIndependentSourceEvent(left: Memory, right: Memory): boolean {
+  const leftEvents = memorySourceEvents(left);
+  const rightEvents = memorySourceEvents(right);
+  for (const eventId of leftEvents) if (rightEvents.has(eventId)) return false;
+  return true;
+}
+
+function hasNegationSignal(value: string): boolean {
+  return /\b(?:cannot|can't|did not|didn't|does not|doesn't|never|no|no longer|not|without)\b|不再|不是|没有|没|未曾|从未|并未|无须|无需/i.test(value);
+}
+
+function hasCompatibleNegation(seed: string, candidate: string, query: string): boolean {
+  const seedNegative = hasNegationSignal(seed);
+  const candidateNegative = hasNegationSignal(candidate);
+  if (seedNegative !== candidateNegative) return false;
+  return !candidateNegative || hasNegationSignal(query);
+}
+
+function corroborationContextScore(
+  seed: Memory,
+  candidate: Memory,
+  plan: QueryPlan,
+  sharedEntities: Set<string>,
+): number {
+  let score = 0;
+  if (isMoneyQuery(plan.query) && hasMoneySignal(seed.content) && hasMoneySignal(candidate.content)) score += 3;
+  if (isAggregateQuery(plan.query) && hasCompletedEventSignal(seed.content) && hasCompletedEventSignal(candidate.content)) {
+    score += 2;
+  }
+  if (isTemporalCompositionQuery(plan.query) && hasTemporalSignal(seed.content) && hasTemporalSignal(candidate.content)) {
+    score += 2;
+  }
+  if (seed.subject_id && candidate.subject_id && seed.subject_id === candidate.subject_id) score += 1;
+  const excluded = new Set([...sharedEntities]);
+  const seedTerms = contextualRecallTerms(`${plan.query} ${seed.content}`)
+    .filter((term) => !excluded.has(term));
+  const candidateText = candidate.content.toLocaleLowerCase();
+  score += Math.min(2, seedTerms.filter((term) => candidateText.includes(term)).length);
+  return score;
+}
+
+function mergeCorroboratingCandidates(
+  items: RecallItem[],
+  candidates: Memory[],
+  plan: QueryPlan,
+): RecallItem[] {
+  const existing = new Set(items.map((item) => item.memory.id));
+  const additions = candidates
+    .filter((memory) => !existing.has(memory.id))
+    .map((memory, index): RecallItem => {
+      const contribution = round(CHANNEL_WEIGHTS.corroboration / (RRF_K + index + 1));
+      return {
+        memory,
+        score: contribution,
+        reasons: [{ channel: "corroboration", rank: index + 1, contribution }],
+      };
+    });
+  return additions.length === 0
+    ? items
+    : placeCorroborationAfterProtected([...items, ...additions], plan);
+}
+
+function placeCorroborationAfterProtected(items: RecallItem[], plan: QueryPlan): RecallItem[] {
+  const additions = items.filter((item) =>
+    item.reasons.length > 0 && item.reasons.every((reason) => reason.channel === "corroboration"));
+  if (additions.length === 0) return items;
+  const additionIds = new Set(additions.map((item) => item.memory.id));
+  const primary = items.filter((item) => !additionIds.has(item.memory.id));
+  const weakIndex = primary.findIndex((item, index) => {
+    if (index < Math.min(2, plan.max_results)) return false;
+    if (item.memory.source.authoritative) return false;
+    if (item.reasons.some((reason) => reason.channel === "claim" || reason.channel === "evidence")) return false;
+    const directChannels = new Set(item.reasons
+      .map((reason) => reason.channel)
+      .filter((channel) => !["related", "domain", "corroboration"].includes(channel)));
+    return directChannels.size < 2;
+  });
+  const insertionIndex = weakIndex < 0 ? primary.length : weakIndex;
+  return [...primary.slice(0, insertionIndex), ...additions, ...primary.slice(insertionIndex)];
+}
+
 function mergeEvidenceFallback(items: RecallItem[], evidence: Memory[], plan: QueryPlan): RecallItem[] {
   const existingById = new Map(items.map((item) => [item.memory.id, item]));
   const maxEvidence = evidenceSlotLimit(plan);
@@ -1131,7 +1482,7 @@ function mergeEvidenceFallback(items: RecallItem[], evidence: Memory[], plan: Qu
   const indirect: RecallItem[] = [];
   for (const item of items) {
     if (promotedIds.has(item.memory.id)) continue;
-    if (item.reasons.some((reason) => !["related", "domain"].includes(reason.channel))) direct.push(item);
+    if (item.reasons.some((reason) => !["related", "domain", "corroboration"].includes(reason.channel))) direct.push(item);
     else indirect.push(item);
   }
   // Reserve early packet slots for authoritative sources, including sources
@@ -1487,7 +1838,7 @@ function isMoneyQuery(query: string): boolean {
 }
 
 function hasMoneySignal(content: string): boolean {
-  return /(?:[$€£¥]\s*\d|\d[\d,.]*\s*(?:dollars?|yuan|euros?|pounds?))/i.test(content);
+  return /(?:[$€£¥]\s*\d|\d[\d,.]*\s*(?:dollars?|yuan|euros?|pounds?|元))/i.test(content);
 }
 
 function hasCompletedEventSignal(content: string): boolean {

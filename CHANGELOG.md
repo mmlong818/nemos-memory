@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.5-alpha.24
+
+- Added conservative, bounded one-hop corroboration for compositional recall using strong specific entity pairs, independent source events, and compatible context.
+- Allowed a second direct source for a single-event relation only when it independently states the same non-duplicate fact with a matching action, strong entity combination, compatible event time, and polarity.
+- Kept supplementation inside existing visibility, scope, sensitivity, lifecycle, confidence, and time filters without increasing result or token budgets or issuing new model requests.
+- Protected existing head results and high-quality evidence while rejecting generic or single-name links, same-event records, polarity mismatches, duplicates, and cross-user candidates.
+
 ## 0.7.5-alpha.23
 
 - Applied deterministic derived-memory quality post-processing after enrichment in both synchronous ingestion and the background queue, including cached extraction replay.

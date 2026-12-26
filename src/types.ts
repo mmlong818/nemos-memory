@@ -643,6 +643,7 @@ export type RecallIntent =
 export type RecallChannel =
   | "claim"
   | "evidence"
+  | "corroboration"
   | "fts"
   | "embedding"
   | "entity"
@@ -1114,7 +1115,7 @@ export interface NemosConfig {
 }
 
 export const LIFECYCLE_ALGORITHM_VERSION = "0.7.1-alpha.1";
-export const RECALL_ALGORITHM_VERSION = "0.7.5-alpha.20";
+export const RECALL_ALGORITHM_VERSION = "0.7.5-alpha.24";
 
 export type LifecycleStage = "append" | "extract" | "persist" | "link" | "schedule" | "complete";
 export type LifecycleStageStatus = "running" | "completed" | "skipped" | "failed";
