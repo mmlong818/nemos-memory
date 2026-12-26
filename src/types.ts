@@ -724,6 +724,10 @@ export interface QueryPlan {
   max_candidates_per_channel: number;
   max_results: number;
   max_tokens: number;
+  /** Explicit state requested by the query; omitted when the query is state-neutral. */
+  requested_fact_state?: RecallFactState;
+  /** Deterministic temporal operation requested by the query. */
+  temporal_relation?: RecallTemporalRelation;
 }
 
 export interface RecallOptions extends SearchOptions {
@@ -750,12 +754,39 @@ export interface RecallReason {
   contribution: number;
 }
 
+export type RecallFactState =
+  | "recommendation"
+  | "intention"
+  | "plan"
+  | "completed"
+  | "cancelled"
+  | "negated"
+  | "unknown";
+
+export type RecallTemporalRelation = "earliest" | "latest" | "ordered" | "span";
+
+export interface RecallTemporalPoint {
+  event_at: string;
+  source: "memory_event_at" | "source_event_at";
+  precision: "day" | "instant";
+}
+
+export interface RecallItemInterpretation {
+  /** State expressed by this evidence, separate from requested_fact_state. */
+  evidence_state: RecallFactState;
+  state_confidence: "explicit" | "inferred" | "unknown";
+  temporal?: RecallTemporalPoint;
+  temporal_position?: "earliest" | "latest" | number;
+}
+
 export interface RecallItem {
   memory: Memory;
   /** Query-focused projection used for packet budgeting and prompt context. */
   excerpt?: string;
   score: number;
   reasons: RecallReason[];
+  /** Deterministic local interpretation for downstream readers. */
+  interpretation?: RecallItemInterpretation;
 }
 
 export interface RecallChannelTrace {
@@ -790,6 +821,17 @@ export interface MemoryPacket {
   estimated_tokens: number;
   reliable: boolean;
   refusal_reason?: "empty_query" | "no_reliable_memory";
+  temporal_answer?: RecallTemporalAnswer;
+}
+
+export interface RecallTemporalAnswer {
+  relation: RecallTemporalRelation;
+  certainty: "exact" | "partial" | "ambiguous";
+  ordered_memory_ids: string[];
+  selected_memory_id?: string;
+  start?: RecallTemporalPoint;
+  end?: RecallTemporalPoint;
+  span_days?: number;
 }
 /** v0.4：getRelevantContext 输出格式。 */
 export type ContextFormat = "flat" | "tiered" | "narrative";
@@ -1174,7 +1216,7 @@ export interface NemosConfig {
 }
 
 export const LIFECYCLE_ALGORITHM_VERSION = "0.7.1-alpha.1";
-export const RECALL_ALGORITHM_VERSION = "0.7.5-alpha.25";
+export const RECALL_ALGORITHM_VERSION = "0.7.5-alpha.26";
 export const INTEGRITY_ALGORITHM_VERSION = "0.7.5-alpha.25";
 
 export type LifecycleStage = "append" | "extract" | "persist" | "link" | "schedule" | "complete";

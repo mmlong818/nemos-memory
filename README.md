@@ -8,7 +8,7 @@ Nemos Memory 面向 AI 助理、Agent、陪伴应用和个人知识工具。它�
 
 项目以嵌入式 TypeScript SDK 交付，默认数据存储为本机 SQLite。应用可以直接接入，不需要另行部署向量数据库或记忆服务器。
 
-> 当前本地源码版本：`0.7.5-alpha.25`，尚未发布。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。alpha.25 为归档向量增加持久化完整性状态：向量写入失败时生命周期明确降级而不是假完成；SDK 可按租户或用户检查健康度，并有界修复缺失向量。构造 `Nemos` 时默认启动有限恢复，已健康向量不会重复计算或重写，修复不重跑抽取，也不会跨用户处理或复活失效记录。该包保持 `private`。
+> 当前本地源码版本：`0.7.5-alpha.26`，尚未发布。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。alpha.26 为明确询问事实状态或时间关系的召回增加本地结构化解释：查询计划可标出请求状态与时间操作，召回项可标出证据状态和事件时间，记忆包可返回排序、最早、最晚或跨度结果。无法从本次有界召回证据确定时会返回 `partial` 或 `ambiguous`，不会强制生成精确结论。alpha.25 的归档向量完整性检查与有界修复能力继续保留。该包保持 `private`。
 
 长内容分块抽取的 `features.extractionConcurrency` 默认值为 `3`。使用自定义模型函数时，该函数需要支持并发调用；如果函数内部使用共享可变状态，请将 `extractionConcurrency` 设为 `1`，恢复串行抽取。
 
@@ -58,7 +58,7 @@ Nemos Memory 围绕这些问题设计。它把“发生过的内容”和“系�
 
 ## 正式评测
 
-`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.25` 源码尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
+`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.26` 本地源码尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
 
 | 产品 | 总准确率 | 六类任务平均 | 拒答准确率 | 端到端耗时 P50 |
 |---|---:|---:|---:|---:|
@@ -139,6 +139,26 @@ await nemos.close();
 省略 `llm.model` 时，Anthropic、OpenAI 和智谱分别使用 `claude-fable-5-2`、`gpt-6.3-astra` 和 `glm-5.4`。升级前请核对费用和数据保留要求。Anthropic 的 [Fable 5.2 要求保留请求数据 30 天](https://platform.claude.com/docs/en/models/fable-5-2/overview)。可用 `llm.model` 固定其他型号，也可使用自定义 Provider。
 
 Embedding 可选。未配置时仍可使用结构化、全文和时间检索。全文检索对中日文做了分词（Node 内置 `Intl.Segmenter`，无额外依赖），搜「验收」能命中「交付验收标准」。旧库首次打开时会自动重建一次 FTS 索引。
+
+### 结构化召回结果
+
+当查询明确询问推荐、意向、计划、完成、取消、否定等事实状态，或最早、最晚、顺序、时间跨度等时间关系时，`recall()` 会在普通证据包之外提供可选的本地结构化解释：
+
+```typescript
+const packet = await memory.recall("Orion 项目从启动到发布相隔多久？", {
+  maxResults: 8,
+  maxTokens: 1800,
+});
+
+console.log(packet.query_plan.requested_fact_state); // 仅在识别到明确状态请求时存在
+console.log(packet.query_plan.temporal_relation);    // "span"
+console.log(packet.items[0]?.interpretation);        // 证据状态及可用的事件时间
+console.log(packet.temporal_answer);                 // exact、partial 或 ambiguous
+```
+
+这些字段是对**本次已召回证据**的确定性本地解释，不是对外部事实的核验，也不是独立于证据包的最终自然语言答案。状态识别目前依赖有限的中英文显式表达；`requested_fact_state` 表示问题所问状态，`interpretation.evidence_state` 表示单条证据实际表达的状态，两者不能混为一谈。时间解释优先使用记忆自身一致的 `event_at`，或可追溯来源事件的一致 `event_at`；消息写入时间、模糊月份、冲突日期和缺失日期不会被包装成精确事件时间。
+
+`temporal_answer.certainty` 只描述返回包内证据是否足以支持该结构化操作。相关记忆未被检索到、被权限或敏感性规则过滤、被 `maxResults` / `maxTokens` 截断、端点名称无法唯一绑定、同一时间存在多个独立事件，或来源日期互相冲突时，结果可能为 `partial` 或 `ambiguous`，并省略 `selected_memory_id`、`start`、`end` 或 `span_days`。调用方应先检查 `certainty`，再使用这些可选字段；需要完整审计时同时检查 `items`、`query_plan` 和 `explainRecall()`。`getRelevantContext()` 继续输出原始或查询投影后的证据文本，不把结构化解释写回记忆内容。
 
 ### 归档向量完整性
 

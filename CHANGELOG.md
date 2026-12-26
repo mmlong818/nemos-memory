@@ -1,8 +1,19 @@
 # Changelog
 
-## 0.7.5-alpha.25
+## 0.7.5-alpha.26
 
 This is the current local source version and has not been published. No benchmark result or performance claim is attached to it.
+
+- Added optional `requested_fact_state` and `temporal_relation` query-plan fields for explicit English and Chinese state or temporal requests.
+- Added per-item `interpretation` that keeps the state expressed by recalled evidence separate from the state requested by the query, without rewriting stored memory content.
+- Added optional structured temporal answers for ordering, earliest, latest, and named-endpoint spans. Event time comes from a consistent memory or traceable source-event `event_at`, not message ingestion time.
+- Grouped derived and archival evidence from the same source event for temporal ordering, and return `partial` or `ambiguous` instead of forcing exact results for missing or conflicting dates, independent same-time ties, imprecise dates, unresolved span endpoints, or packet-budget truncation.
+- Kept the structured result bounded by normal retrieval, namespace, visibility, sensitivity, lifecycle, result-count, and token-budget rules. It is a deterministic interpretation of the returned packet, not external fact verification or a standalone final answer.
+- Kept `getRelevantContext()` on original or query-projected evidence text; structured consumers should read the optional fields returned by `recall()` and check `temporal_answer.certainty` before using exact-only fields.
+
+## 0.7.5-alpha.25
+
+This was a local source version and was not published. No benchmark result or performance claim is attached to it.
 
 - Added archival-vector integrity state keyed by tenant, user, and event so a failed write is explicitly degraded without sharing state across users; the integrity APIs do not inspect derived-memory vectors.
 - Added read-only `checkEmbeddingIntegrity()` and explicit bounded `repairEmbeddingIntegrity()` APIs at tenant and tenant/user scope. Checks summarize the full archival namespace while bounding returned gap details; repair enumerates only active archival records with a missing vector or current-provider model/dimension mismatch, without re-running extraction or rewriting or counting matching healthy vectors.

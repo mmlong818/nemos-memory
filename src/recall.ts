@@ -14,10 +14,14 @@ import type {
   QueryPlan,
   RecallChannel,
   RecallChannelTrace,
+  RecallFactState,
   RecallIntent,
   RecallItem,
   RecallOptions,
   RecallRejection,
+  RecallTemporalAnswer,
+  RecallTemporalPoint,
+  RecallTemporalRelation,
   RecallTimeRange,
   RecallTrace,
 } from "./types.js";
@@ -101,6 +105,8 @@ export function planRecallQuery(
     || options.includeInvalidated === true
     || intent === "historical_fact"
     || isPastTimeRange(timeRange, options.now);
+  const requestedFactState = inferRequestedFactState(normalized);
+  const temporalRelation = inferTemporalRelation(normalized);
   return {
     algorithm_version: RECALL_ALGORITHM_VERSION,
     query: normalized,
@@ -121,6 +127,8 @@ export function planRecallQuery(
     max_candidates_per_channel: clamp(options.maxCandidatesPerChannel ?? 50, 1, 50),
     max_results: clamp(options.maxResults ?? options.topK ?? 12, 1, 50),
     max_tokens: clamp(options.maxTokens ?? 1800, 128, 8192),
+    ...(requestedFactState ? { requested_fact_state: requestedFactState } : {}),
+    ...(temporalRelation ? { temporal_relation: temporalRelation } : {}),
   };
 }
 
@@ -275,10 +283,12 @@ export class RecallService {
     items = filterPersonalCompositionalNoise(items, plan, rejected);
     items = enforceSingleEventRelationIntegrity(items, plan, rejected);
     items = this.prioritizeExplicitUpdates(items, plan);
+    items = this.interpretRecallItems(items, plan);
     items = placeCorroborationAfterProtected(items, plan);
     items = projectOversizedItems(items, plan);
     items = applyPacketBudget(items, plan, rejected);
     items = prioritizeDirectEvidenceOverBackground(items);
+    const temporalAnswer = buildTemporalAnswer(items, plan);
 
     const trace = this.makeTrace(plan, accepted, rejected, items, started);
     this.traces.put(trace);
@@ -289,6 +299,7 @@ export class RecallService {
       estimated_tokens: estimateTokens(items),
       reliable: items.length > 0,
       ...(items.length === 0 ? { refusal_reason: "no_reliable_memory" as const } : {}),
+      ...(temporalAnswer ? { temporal_answer: temporalAnswer } : {}),
     };
   }
 
@@ -576,6 +587,78 @@ export class RecallService {
       .sort((left, right) => right.sourceTime.localeCompare(left.sourceTime) || left.index - right.index)
       .map((entry) => entry.item);
   }
+
+  private interpretRecallItems(items: RecallItem[], plan: QueryPlan): RecallItem[] {
+    if (!plan.requested_fact_state && !plan.temporal_relation) return items;
+    const interpreted = items.map((item) => {
+      const temporal = this.resolveTemporalPoint(item.memory);
+      return {
+        ...item,
+        interpretation: {
+          ...classifyEvidenceState(item.memory.content),
+          ...(temporal ? { temporal } : {}),
+        },
+      };
+    });
+    if (!plan.temporal_relation) return interpreted;
+
+    const dated = interpreted.filter((item) => item.interpretation.temporal);
+    const undated = interpreted.filter((item) => !item.interpretation.temporal);
+    const groups = new Map<string, typeof dated>();
+    for (const item of dated) {
+      const groupId = temporalGroupId(item.memory);
+      const group = groups.get(groupId) ?? [];
+      group.push(item);
+      groups.set(groupId, group);
+    }
+    const orderedGroups = [...groups.values()].sort((left, right) =>
+      Date.parse(left[0]!.interpretation.temporal!.event_at)
+        - Date.parse(right[0]!.interpretation.temporal!.event_at));
+    if (plan.temporal_relation === "latest") orderedGroups.reverse();
+    for (const group of orderedGroups) {
+      group.sort((left, right) => temporalAnchorPriority(right) - temporalAnchorPriority(left));
+    }
+    const anchors = orderedGroups.map((group) => group[0]!);
+    const anchorIds = new Set(anchors.map((item) => item.memory.id));
+    const ordered = [...anchors, ...orderedGroups.flat().filter((item) => !anchorIds.has(item.memory.id))];
+    const lastGroupIndex = orderedGroups.length - 1;
+    const orderedItems = ordered.map((item) => {
+      const groupIndex = orderedGroups.findIndex((group) => group.some((entry) => entry.memory.id === item.memory.id));
+      return {
+        ...item,
+        interpretation: {
+          ...item.interpretation,
+          temporal_position: plan.temporal_relation === "earliest" && groupIndex === 0
+            ? "earliest" as const
+            : plan.temporal_relation === "latest" && groupIndex === 0
+              ? "latest" as const
+              : plan.temporal_relation === "span" && groupIndex === 0
+                ? "earliest" as const
+                : plan.temporal_relation === "span" && groupIndex === lastGroupIndex
+                  ? "latest" as const
+                  : groupIndex + 1,
+        },
+      };
+    });
+    return [...orderedItems, ...undated];
+  }
+
+  private resolveTemporalPoint(memory: Memory): RecallTemporalPoint | undefined {
+    const direct = preciseEventPoint(memory.event_at, "memory_event_at");
+    const sourceIds = unique([
+      ...(memory.archival_ref ? [memory.archival_ref] : []),
+      ...(memory.source_event_ids ?? []).filter((id) => id !== memory.id),
+    ]);
+    const sourcePoints = sourceIds
+      .map((id) => this.options.storage.findById(this.options.tenantId, this.options.userId, id))
+      .filter((source): source is Memory => source !== null)
+      .map((source) => preciseEventPoint(source.event_at, "source_event_at"))
+      .filter((point): point is RecallTemporalPoint => point !== undefined);
+    const points = [...(direct ? [direct] : []), ...sourcePoints];
+    const instants = unique(points.map((point) => point.event_at));
+    if (instants.length !== 1) return undefined;
+    return direct ?? sourcePoints[0];
+  }
   private async runChannel(
     channel: RecallChannel,
     operation: () => Memory[] | Promise<Memory[]>,
@@ -645,6 +728,35 @@ function inferIntent(query: string): RecallIntent {
   if (/发生|做了什么|会议|讨论|刚才|昨天|今天|上周|上个月|when|what happened/i.test(query)) return "episode";
   if (/现在|目前|当前|如今|现居|是什么|多少|哪里|哪儿|叫什么|current|currently|now|what is/i.test(query)) return "current_fact";
   return "general";
+}
+
+function inferRequestedFactState(query: string): RecallFactState | undefined {
+  if (/\b(?:cancel(?:led|ed|ation)?|called off|no longer going)\b|取消|作废|不去了|不再进行/i.test(query)) {
+    return "cancelled";
+  }
+  if (/\b(?:recommend(?:ed|ation)?|suggest(?:ed|ion)?)\b|推荐|建议/i.test(query)) return "recommendation";
+  if (/\b(?:intend(?:ed|ing)?|want(?:ed)? to|hope(?:d)? to|consider(?:ed|ing)?)\b|意向|想要|考虑/i.test(query)) {
+    return "intention";
+  }
+  if (/\b(?:plans?|planned|planning|scheduled|upcoming|going to)\b|计划|安排|打算/i.test(query)) return "plan";
+  if (/\b(?:did i|have i|completed|finished|done|actually|attended|visited|bought|went)\b|已经|已完成|完成了|做了|去了|参加了|买了|实际/i.test(query)) {
+    return "completed";
+  }
+  if (/\b(?:did not|didn't|never|not done)\b|没有|没做|未完成|否定/i.test(query)) return "negated";
+  if (/\b(?:unknown|unclear|uncertain)\b|未知|不确定/i.test(query)) return "unknown";
+  return undefined;
+}
+
+function inferTemporalRelation(query: string): RecallTemporalRelation | undefined {
+  if (/\b(?:how long|between|from .{0,80} to|span|duration|days? passed|weeks? passed)\b|相隔|间隔|跨度|多久|经过.{0,12}(?:天|周|月|年)/i.test(query)) {
+    return "span";
+  }
+  if (/\b(?:most recently|latest|last one|newest)\b|最近一次|最晚|最后一次/i.test(query)) return "latest";
+  if (/\b(?:earliest|first one|which .{0,80} first|what .{0,80} first)\b|最早|哪个.{0,20}先|哪次.{0,20}先/i.test(query)) {
+    return "earliest";
+  }
+  if (/\b(?:chronological|in order|sequence|order of)\b|先后|顺序|早到晚|时间线/i.test(query)) return "ordered";
+  return undefined;
 }
 
 function contradictsQueriedRole(plan: QueryPlan, claimMemories: Memory[]): boolean {
@@ -1029,7 +1141,13 @@ function enforceSingleEventRelationIntegrity(
       item.memory.source.authoritative || memoryRepresentsUser(item.memory));
     const searchable = personalItems.map((item) => recallItemContent(item)).join(" ").toLowerCase();
     const coverage = terms.filter((term) => searchable.includes(term)).length;
-    return { sourceId, group, score: coverage * 100 + group.reduce((sum, item) => sum + item.score, 0) };
+    const stateScore = Math.max(0, ...personalItems.map((item) =>
+      factStateMatchScore(plan.requested_fact_state, classifyEvidenceState(item.memory.content).evidence_state)));
+    return {
+      sourceId,
+      group,
+      score: stateScore * 1_000 + coverage * 100 + group.reduce((sum, item) => sum + item.score, 0),
+    };
   }).sort((left, right) => right.score - left.score);
   const selectedGroup = rankedGroups[0]!.group;
   const selected = new Set(selectedGroup.map((item) => item.memory.id));
@@ -1074,6 +1192,12 @@ function isStrictIndependentFactCorroboration(
   if (!hasIndependentSourceEvent(anchor.memory, candidate.memory)) return false;
   if (comparableEvidenceText(anchor.memory.content) === comparableEvidenceText(candidate.memory.content)) return false;
   if (!hasCompatibleNegation(anchor.memory.content, candidate.memory.content, plan.query)) return false;
+  if (plan.requested_fact_state) {
+    const anchorState = classifyEvidenceState(anchor.memory.content).evidence_state;
+    const candidateState = classifyEvidenceState(candidate.memory.content).evidence_state;
+    if (!isCompatibleCorroborationState(plan.requested_fact_state, anchorState)
+      || !isCompatibleCorroborationState(plan.requested_fact_state, candidateState)) return false;
+  }
   if (!hasCompatibleFactTime(anchor.memory, candidate.memory)) return false;
   if (!hasStrongFactEntityCombination(anchor.memory, candidate.memory)) return false;
 
@@ -1544,6 +1668,66 @@ function compareCurrentClaim(left: RecallItem, right: RecallItem, now: string): 
   return left.score - right.score;
 }
 
+function classifyEvidenceState(content: string): {
+  evidence_state: RecallFactState;
+  state_confidence: "explicit" | "inferred" | "unknown";
+} {
+  if (/\b(?:cancel(?:led|ed)|called off|abandoned|scrapped|no longer (?:going|planning))\b|取消了|已取消|作废了|放弃了|不去了|不再进行/i.test(content)) {
+    return { evidence_state: "cancelled", state_confidence: "explicit" };
+  }
+  if (/\b(?:did not|didn't|never|was not|were not|has not|have not|not completed|not finished)\b|没有(?:去|做|完成|参加|购买|买)|没(?:去|做|完成|参加|购买|买)|未(?:完成|参加|购买|进行)|并未/i.test(content)) {
+    return { evidence_state: "negated", state_confidence: "explicit" };
+  }
+  if (/\b(?:completed|finished|attended|presented|visited|bought|purchased|went to|submitted|paid|repaired|fixed|cleaned|washed|used|wore|received|started|began|graduated|booked and (?:took|attended))\b|已完成|完成了|参加了|展示了|汇报了|去了|参观了|买了|购买了|提交了|支付了|修好了|清洗了|清洁了|使用了|穿了|收到了|开始了|毕业了/i.test(content)) {
+    return { evidence_state: "completed", state_confidence: "explicit" };
+  }
+  if (/\b(?:plans? to|planned to|planning to|scheduled to|going to|upcoming|booked for)\b|计划(?:去|做|参加|购买|开始)|安排(?:去|做|参加)|打算(?:去|做|参加|购买)/i.test(content)) {
+    return { evidence_state: "plan", state_confidence: "explicit" };
+  }
+  if (/\b(?:intend(?:ed|ing)? to|want(?:ed)? to|hope(?:d)? to|consider(?:ed|ing)?|thinking (?:of|about))\b|想要|希望|考虑(?:去|做|参加|购买)|有意/i.test(content)) {
+    return { evidence_state: "intention", state_confidence: "explicit" };
+  }
+  if (/\b(?:recommend(?:ed|ation)?|suggest(?:ed|ion)?|advised?)\b|推荐|建议/i.test(content)) {
+    return { evidence_state: "recommendation", state_confidence: "explicit" };
+  }
+  if (/\b(?:will|may|might|could)\b|可能|也许|或许/i.test(content)) {
+    return { evidence_state: "unknown", state_confidence: "inferred" };
+  }
+  return { evidence_state: "unknown", state_confidence: "unknown" };
+}
+
+function factStateMatchScore(requested: RecallFactState | undefined, evidence: RecallFactState): number {
+  if (!requested) return 0;
+  if (requested === evidence) return 5;
+  if (requested === "completed") return ["cancelled", "negated"].includes(evidence) ? 1 : 0;
+  if (requested === "plan") {
+    if (evidence === "intention") return 4;
+    if (evidence === "recommendation" || evidence === "completed") return 2;
+  }
+  if (requested === "intention" && evidence === "plan") return 4;
+  if (requested === "unknown" && evidence === "negated") return 1;
+  return 0;
+}
+
+function isCompatibleCorroborationState(requested: RecallFactState, evidence: RecallFactState): boolean {
+  if (requested === evidence || evidence === "unknown") return true;
+  if (requested === "completed") return !["recommendation", "intention", "plan"].includes(evidence);
+  if (requested === "plan") return evidence === "intention";
+  if (requested === "intention") return evidence === "plan";
+  return false;
+}
+
+function preciseEventPoint(
+  value: string | undefined,
+  source: RecallTemporalPoint["source"],
+): RecallTemporalPoint | undefined {
+  if (!value || !/^\d{4}-\d{2}-\d{2}(?:$|T|\s)/.test(value)) return undefined;
+  const eventAt = canonicalMemoryTimestamp(value);
+  if (!eventAt) return undefined;
+  const precision = /^\d{4}-\d{2}-\d{2}$/.test(value) ? "day" : "instant";
+  return { event_at: eventAt, source, precision };
+}
+
 function effectiveTime(memory: Memory): string {
   return memory.valid_at ?? memory.event_at ?? memory.created_at;
 }
@@ -1610,6 +1794,136 @@ function applyPacketBudget(items: RecallItem[], plan: QueryPlan, rejected: Recal
     tokens += itemTokens;
   }
   return selected;
+}
+
+function buildTemporalAnswer(items: RecallItem[], plan: QueryPlan): RecallTemporalAnswer | undefined {
+  const relation = plan.temporal_relation;
+  if (!relation) return undefined;
+  const dated = items
+    .filter((item) => item.interpretation?.temporal)
+    .sort((left, right) => Date.parse(left.interpretation!.temporal!.event_at)
+      - Date.parse(right.interpretation!.temporal!.event_at));
+  const undatedCount = items.length - dated.length;
+  const ordered = relation === "latest" ? [...dated].reverse() : dated;
+  const orderedMemoryIds = ordered.map((item) => item.memory.id);
+  const uniqueInstants = unique(dated.map((item) => item.interpretation!.temporal!.event_at));
+  const datedGroups = new Map<string, Set<string>>();
+  for (const item of dated) {
+    const instant = item.interpretation!.temporal!.event_at;
+    const groups = datedGroups.get(instant) ?? new Set<string>();
+    groups.add(temporalGroupId(item.memory));
+    datedGroups.set(instant, groups);
+  }
+  const hasDateTie = [...datedGroups.values()].some((groups) => groups.size > 1);
+  if (dated.length === 0) {
+    return { relation, certainty: "ambiguous", ordered_memory_ids: [] };
+  }
+
+  if (relation === "ordered") {
+    return {
+      relation,
+      certainty: undatedCount === 0 && uniqueInstants.length >= 2 && !hasDateTie ? "exact" : "partial",
+      ordered_memory_ids: orderedMemoryIds,
+    };
+  }
+  if (relation === "span") {
+    const endpoints = spanEndpointTerms(plan.query);
+    const left = endpoints ? resolveSpanEndpoint(items, endpoints.left, endpoints.right) : undefined;
+    const right = endpoints ? resolveSpanEndpoint(items, endpoints.right, endpoints.left) : undefined;
+    if (!left || !right || left.groupId === right.groupId || left.point.event_at === right.point.event_at) {
+      return { relation, certainty: "ambiguous", ordered_memory_ids: orderedMemoryIds };
+    }
+    const [start, end] = Date.parse(left.point.event_at) < Date.parse(right.point.event_at)
+      ? [left.point, right.point]
+      : [right.point, left.point];
+    return {
+      relation,
+      certainty: "exact",
+      ordered_memory_ids: orderedMemoryIds,
+      start,
+      end,
+      span_days: round((Date.parse(end.event_at) - Date.parse(start.event_at)) / 86400000),
+    };
+  }
+  const targetInstant = ordered[0]!.interpretation!.temporal!.event_at;
+  if (undatedCount > 0 || (datedGroups.get(targetInstant)?.size ?? 0) !== 1) {
+    return { relation, certainty: "ambiguous", ordered_memory_ids: orderedMemoryIds };
+  }
+  if (relation === "earliest" || relation === "latest") {
+    return {
+      relation,
+      certainty: "exact",
+      ordered_memory_ids: orderedMemoryIds,
+      selected_memory_id: ordered[0]!.memory.id,
+    };
+  }
+  return { relation, certainty: "ambiguous", ordered_memory_ids: orderedMemoryIds };
+}
+
+function temporalGroupId(memory: Memory): string {
+  return memory.layer === "archival"
+    ? memory.id
+    : memory.archival_ref ?? memory.source_event_ids?.find((id) => id !== memory.id) ?? memory.id;
+}
+
+function temporalAnchorPriority(item: RecallItem): number {
+  if (item.memory.layer === "archival" && item.memory.source.authoritative) return 3;
+  if (item.memory.layer === "archival") return 2;
+  if (item.memory.archival_ref || (item.memory.source_event_ids?.length ?? 0) > 0) return 1;
+  return 0;
+}
+
+const SPAN_ENDPOINT_STOP_WORDS = new Set([
+  "all", "and", "between", "days", "day", "did", "from", "how", "many", "milestone",
+  "milestones", "passed", "the", "to", "what", "when", "之间", "从", "到", "多久", "相隔",
+  "经过", "间隔", "里程碑", "多少", "天",
+]);
+
+function spanEndpointTerms(query: string): { left: string[]; right: string[] } | undefined {
+  const english = query.match(/\bbetween\s+(.{2,80}?)\s+and\s+(.{2,80}?)(?:[?.!,]|$)/i)
+    ?? query.match(/\bfrom\s+(.{2,80}?)\s+to\s+(.{2,80}?)(?:[?.!,]|$)/i);
+  const chinese = query.match(/(?:从\s*)?(.{2,40}?)\s*(?:到|至|与|和)\s*(.{2,40}?)(?:之间|相隔|间隔|经过|多久|[？?]|$)/u);
+  const match = english ?? chinese;
+  if (!match) return undefined;
+  const left = endpointTerms(match[1]!);
+  const right = endpointTerms(match[2]!);
+  const shared = new Set(left.filter((term) => right.includes(term)));
+  const distinctiveLeft = left.filter((term) => !shared.has(term));
+  const distinctiveRight = right.filter((term) => !shared.has(term));
+  if (distinctiveLeft.length === 0 || distinctiveRight.length === 0) return undefined;
+  return { left: distinctiveLeft, right: distinctiveRight };
+}
+
+function endpointTerms(value: string): string[] {
+  return unique(memorySearchTokens(value)
+    .map((term) => normalizeEvidenceTerm(term))
+    .filter((term) => term.length >= 2 && !SPAN_ENDPOINT_STOP_WORDS.has(term)));
+}
+
+function resolveSpanEndpoint(
+  items: RecallItem[],
+  endpoint: string[],
+  opposite: string[],
+): { groupId: string; point: RecallTemporalPoint } | undefined {
+  const matches = items.filter((item) => {
+    const searchable = `${item.memory.content} ${JSON.stringify(item.memory.object_json ?? "")}`.toLocaleLowerCase();
+    const endpointMatches = endpoint.filter((term) => searchable.includes(term)).length;
+    const oppositeMatches = opposite.filter((term) => searchable.includes(term)).length;
+    return endpointMatches === endpoint.length && oppositeMatches < opposite.length;
+  });
+  if (matches.length === 0 || matches.some((item) => !item.interpretation?.temporal)) return undefined;
+  const groups = new Map<string, RecallTemporalPoint[]>();
+  for (const item of matches) {
+    const groupId = temporalGroupId(item.memory);
+    const points = groups.get(groupId) ?? [];
+    points.push(item.interpretation!.temporal!);
+    groups.set(groupId, points);
+  }
+  if (groups.size !== 1) return undefined;
+  const [groupId, points] = [...groups.entries()][0]!;
+  const instants = unique(points.map((point) => point.event_at));
+  if (instants.length !== 1) return undefined;
+  return { groupId, point: points[0]! };
 }
 
 function prioritizeDirectEvidenceOverBackground(items: RecallItem[]): RecallItem[] {

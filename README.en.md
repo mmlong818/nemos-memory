@@ -8,7 +8,7 @@ Nemos Memory is built for AI assistants, agents, companion applications, and per
 
 It ships as an embedded TypeScript SDK backed by local SQLite. Applications can integrate it without deploying a separate vector database or memory server.
 
-> Current local source version: `0.7.5-alpha.25`; it has not been published. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Alpha.25 persists archival-vector integrity state: a failed vector write is explicitly degraded instead of appearing complete. The SDK can check health per tenant or user and perform bounded repair. Construction of `Nemos` starts bounded recovery by default; healthy vectors are not embedded or rewritten again, extraction is not repeated, and repair neither crosses users nor revives inactive records. The package remains `private`.
+> Current local source version: `0.7.5-alpha.26`; it has not been published. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Alpha.26 adds local structured interpretation when a recall query explicitly asks about a fact state or temporal relation: the query plan can expose the requested state and operation, recall items can expose evidence state and event time, and the packet can return ordering, earliest, latest, or span results. When the bounded recalled evidence cannot support a conclusion, the result is `partial` or `ambiguous` instead of a forced exact answer. Alpha.25 archival-vector integrity checks and bounded repair remain available. The package remains `private`.
 
 `features.extractionConcurrency` defaults to `3` for long-content chunk extraction. A custom model function must support concurrent calls; if it uses shared mutable state internally, set `extractionConcurrency` to `1` to restore serial extraction.
 
@@ -58,7 +58,7 @@ A new fact value does not erase the old record. Nemos Memory retains history and
 
 ## Formal evaluation
 
-`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current `0.7.5-alpha.25` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
+`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current local `0.7.5-alpha.26` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
 
 | Product | Overall accuracy | Six-task macro average | Abstention accuracy | End-to-end P50 |
 |---|---:|---:|---:|---:|
@@ -139,6 +139,26 @@ await nemos.close();
 If you omit `llm.model`, the defaults are `claude-fable-5-2` for Anthropic, `gpt-6.3-astra` for OpenAI, and `glm-5.4` for Zhipu. Check pricing and data retention requirements before upgrading. Anthropic [requires 30-day data retention for Fable 5.2](https://platform.claude.com/docs/en/models/fable-5-2/overview). To pin a different model, set `llm.model`. You can also use a custom provider.
 
 Embeddings are optional. Structured, full-text, and temporal retrieval remain available without them. Full-text search segments Chinese and Japanese text with Node's built-in `Intl.Segmenter` (no extra dependency), so "验收" matches "交付验收标准". Existing databases rebuild their FTS index once on first open.
+
+### Structured recall results
+
+When a query explicitly asks about a recommendation, intention, plan, completion, cancellation, negation, or another supported fact state, or asks for an earliest, latest, ordered, or span relationship, `recall()` can add local structured interpretation to the ordinary evidence packet:
+
+```typescript
+const packet = await memory.recall("How long was it from Orion kickoff to release?", {
+  maxResults: 8,
+  maxTokens: 1800,
+});
+
+console.log(packet.query_plan.requested_fact_state); // Present only for an explicit state request
+console.log(packet.query_plan.temporal_relation);    // "span"
+console.log(packet.items[0]?.interpretation);        // Evidence state and available event time
+console.log(packet.temporal_answer);                 // exact, partial, or ambiguous
+```
+
+These fields are deterministic local interpretations of the **evidence recalled for this request**. They are not external fact verification and are not a final natural-language answer independent of the packet. State recognition currently uses a bounded set of explicit English and Chinese expressions. `requested_fact_state` describes what the query asks for, while `interpretation.evidence_state` describes what one evidence item states; consumers must not treat them as the same value. Temporal interpretation uses a memory's consistent `event_at`, or a consistent `event_at` from its traceable source event. Ingestion time, month-only values, conflicting dates, and missing dates are not presented as precise event times.
+
+`temporal_answer.certainty` only reports whether the returned packet supports the requested structured operation. A relevant memory may be absent from retrieval, filtered by access or sensitivity rules, truncated by `maxResults` / `maxTokens`, fail unique endpoint binding, tie with an independent event at the same time, or carry conflicting source dates. In those cases the answer can be `partial` or `ambiguous`, with `selected_memory_id`, `start`, `end`, or `span_days` omitted. Check `certainty` before consuming optional fields, and inspect `items`, `query_plan`, and `explainRecall()` when an audit trail is required. `getRelevantContext()` continues to render the original or query-projected evidence text; it does not write structured interpretation back into memory content.
 
 ### Archival embedding integrity
 

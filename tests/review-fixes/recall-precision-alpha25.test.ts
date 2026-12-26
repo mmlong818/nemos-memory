@@ -73,7 +73,7 @@ test("alpha.25 ranks direct evidence above adjacent background without changing 
     const backgroundIndex = ids.indexOf(background.id);
     const supportItem = packet.items.find((item) => item.memory.id === support.id);
 
-    assert.equal(packet.query_plan.algorithm_version, "0.7.5-alpha.25");
+    assert.equal(packet.query_plan.algorithm_version, "0.7.5-alpha.26");
     assert.deepEqual(new Set(ids), new Set([
       answer.id,
       background.id,
