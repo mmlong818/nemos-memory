@@ -22,6 +22,7 @@ import type {
 } from "./types.js";
 import { UserMemory } from "./user-memory.js";
 import { RealWorldEventShadowObserver } from "./real-world-events.js";
+import type { RealWorldEventShadowAudit } from "./real-world-event-alpha29.js";
 
 const DEFAULT_SCOPE = "global";
 const DEFAULT_TENANT = "default";
@@ -168,6 +169,11 @@ export class Nemos {
   /** v0.3：power-user 接口，暴露 worker。 */
   workerHandle(): NemosWorker {
     return this.worker;
+  }
+
+  /** Isolated alpha29 diagnostics and reversible operations; never participates in recall. */
+  realWorldEventShadow(): RealWorldEventShadowAudit {
+    return this.realWorldEvents.auditSurface();
   }
 
   /**

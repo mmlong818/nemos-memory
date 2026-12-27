@@ -26,6 +26,11 @@ import type {
   Prospective,
   ProspectivePrediction,
   EventObservation,
+  EventIdentityAssessment,
+  RealWorldEvent,
+  RealWorldEventCandidateWrite,
+  RealWorldEventMembership,
+  RealWorldEventMutation,
   RealWorldEventOperation,
   RecallTimeRange,
 } from "../types.js";
@@ -87,6 +92,11 @@ export interface RealWorldObservationAccess {
   visibilityKey: string;
   viewer: MemoryViewer;
   includeSensitive?: boolean;
+}
+
+export interface RealWorldEventReadOptions {
+  /** Defaults to 200 and is clamped to 1..500. */
+  limit?: number;
 }
 
 export interface ExtractionChunkCheckpoint {
@@ -170,17 +180,48 @@ export interface Storage {
     observation: EventObservation,
     operation: RealWorldEventOperation,
   ): EventObservation;
+  insertRealWorldEventCandidate(write: RealWorldEventCandidateWrite): RealWorldEvent;
   getRealWorldObservation(
     access: RealWorldObservationAccess,
     observationId: string,
   ): EventObservation | null;
   listRealWorldObservations(
     access: RealWorldObservationAccess,
-    opts?: { sourceMemoryId?: string; sourceWriteEventId?: string; includeRetracted?: boolean },
+    opts?: {
+      sourceMemoryId?: string;
+      sourceWriteEventId?: string;
+      includeRetracted?: boolean;
+      limit?: number;
+    },
   ): EventObservation[];
   listRealWorldEventOperations(
     access: RealWorldObservationAccess,
+    opts?: RealWorldEventReadOptions,
   ): RealWorldEventOperation[];
+  getRealWorldEventOperation(
+    access: RealWorldObservationAccess,
+    operationId: string,
+  ): RealWorldEventOperation | null;
+  listRealWorldEvents(
+    access: RealWorldObservationAccess,
+    opts?: RealWorldEventReadOptions,
+  ): RealWorldEvent[];
+  getRealWorldEvent(
+    access: RealWorldObservationAccess,
+    eventId: string,
+  ): RealWorldEvent | null;
+  listRealWorldEventMemberships(
+    access: RealWorldObservationAccess,
+    opts?: { eventId?: string; includeInactive?: boolean; limit?: number },
+  ): RealWorldEventMembership[];
+  listRealWorldEventIdentityAssessments(
+    access: RealWorldObservationAccess,
+    opts?: RealWorldEventReadOptions,
+  ): EventIdentityAssessment[];
+  applyRealWorldEventMutation(
+    access: RealWorldObservationAccess,
+    mutation: RealWorldEventMutation,
+  ): RealWorldEventOperation;
   retractRealWorldObservationsBySource(
     tenantId: string,
     userId: string,

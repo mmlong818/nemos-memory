@@ -1,5 +1,6 @@
 // storage/memory-impl.ts — Storage 的纯内存实现（仅测试用）
 
+import { createHash } from "node:crypto";
 import { canView, defaultVisibility, visibilityKey } from "../visibility.js";
 import { canonicalJson } from "../claims.js";
 import {
@@ -22,6 +23,12 @@ import {
   type IdentityOperation,
   type Prospective,
   type EventObservation,
+  type EventIdentityAssessment,
+  type RealWorldEvent,
+  type RealWorldEventCandidateWrite,
+  type RealWorldEventMembership,
+  type RealWorldEventMutation,
+  type RealWorldEventRevision,
   type RealWorldEventOperation,
   type RecallTimeRange,
   type ReflectionState,
@@ -39,6 +46,7 @@ import type {
   Storage,
   StorageNamespace,
   RealWorldObservationAccess,
+  RealWorldEventReadOptions,
   StorylineQuery,
 } from "./types.js";
 import { cosineSimLocal } from "./row-mapper.js";
@@ -46,6 +54,10 @@ import { nowIso } from "../utils/id.js";
 import { ensureMemoryQualityMetadata } from "../salience.js";
 import { memorySearchTokens } from "../memory-text.js";
 import { parseMemoryTimestamp } from "../memory-time.js";
+
+function realWorldReadLimit(value: number | undefined): number {
+  return Math.max(1, Math.min(500, Number.isInteger(value) ? value! : 200));
+}
 
 export class InMemoryStorage implements Storage {
   private readonly data = new Map<string, Memory>(); // key: tenant|user|layer|id
@@ -90,6 +102,10 @@ export class InMemoryStorage implements Storage {
   private readonly realWorldObservations = new Map<string, EventObservation>();
   private readonly realWorldObservationKeys = new Map<string, string>();
   private readonly realWorldEventOperations = new Map<string, RealWorldEventOperation>();
+  private readonly realWorldEvents = new Map<string, RealWorldEvent>();
+  private readonly realWorldEventRevisions = new Map<string, RealWorldEventRevision>();
+  private readonly realWorldEventMemberships = new Map<string, RealWorldEventMembership>();
+  private readonly realWorldEventIdentityAssessments = new Map<string, EventIdentityAssessment>();
 
   private key(t: string, u: string, layer: Layer, id: string): string {
     return `${t}|${u}|${layer}|${id}`;
@@ -112,6 +128,26 @@ export class InMemoryStorage implements Storage {
       && visibilityKey(source, access.userId) === access.visibilityKey
       && canView(source.visibility, access.viewer)
       && (access.includeSensitive === true || source.sensitive !== true);
+  }
+
+  private realWorldEventKey(tenantId: string, userId: string, eventId: string): string {
+    return `${tenantId}|${userId}|${eventId}`;
+  }
+
+  private canAccessRealWorldEvent(event: RealWorldEvent, access: RealWorldObservationAccess): boolean {
+    if (
+      event.tenant_id !== access.tenantId
+      || event.user_id !== access.userId
+      || event.space_id !== access.spaceId
+      || event.visibility_key !== access.visibilityKey
+    ) return false;
+    return [...this.realWorldEventMemberships.values()].some((membership) => {
+      if (membership.event_id !== event.id) return false;
+      const observation = this.realWorldObservations.get(
+        `${membership.tenant_id}|${membership.user_id}|${membership.observation_id}`,
+      );
+      return observation !== undefined && this.canAccessRealWorldObservation(observation, access);
+    });
   }
 
   /** 内存实现无回滚语义（仅测试用）；接口契约见 storage/types.ts。 */
@@ -168,6 +204,64 @@ export class InMemoryStorage implements Storage {
     return structuredClone(stored);
   }
 
+  insertRealWorldEventCandidate(write: RealWorldEventCandidateWrite): RealWorldEvent {
+    const { observation, operation, event, revision, membership, assessments } = write;
+    if (
+      event.tenant_id !== observation.tenant_id
+      || event.user_id !== observation.user_id
+      || event.space_id !== observation.space_id
+      || event.visibility_key !== observation.visibility_key
+      || revision.event_id !== event.id
+      || revision.revision !== event.revision
+      || membership.observation_id !== observation.id
+      || membership.event_id !== event.id
+      || membership.tenant_id !== event.tenant_id
+      || membership.user_id !== event.user_id
+      || revision.canonical_json !== canonicalJson(event)
+      || revision.revision_hash !== createHash("sha256").update(revision.canonical_json).digest("hex")
+    ) throw new Error("[nemos real-world-events] candidate bundle mismatch");
+    const eventKey = this.realWorldEventKey(event.tenant_id, event.user_id, event.id);
+    const current = this.realWorldEvents.get(eventKey);
+    const operationKey = `${operation.tenant_id}|${operation.user_id}|${operation.idempotency_key}`;
+    const existingOperation = this.realWorldEventOperations.get(operationKey);
+    if (existingOperation) {
+      if (canonicalJson(existingOperation) !== canonicalJson(operation)) {
+        throw new Error("[nemos real-world-events] idempotency key payload conflict");
+      }
+      this.insertRealWorldObservation(observation, operation);
+      return structuredClone(current ?? event);
+    }
+    const currentRevision = current?.revision ?? null;
+    if (currentRevision !== write.expected_event_revision) {
+      throw new Error(`[nemos real-world-events] revision conflict for ${event.id}`);
+    }
+    for (const assessment of assessments) {
+      if (
+        assessment.tenant_id !== event.tenant_id
+        || assessment.user_id !== event.user_id
+        || assessment.space_id !== event.space_id
+        || assessment.visibility_key !== event.visibility_key
+      ) throw new Error("[nemos real-world-events] assessment partition mismatch");
+    }
+    this.insertRealWorldObservation(observation, operation);
+    this.realWorldEvents.set(eventKey, structuredClone(event));
+    this.realWorldEventRevisions.set(
+      `${event.tenant_id}|${event.user_id}|${event.id}|${revision.revision}`,
+      structuredClone(revision),
+    );
+    this.realWorldEventMemberships.set(
+      `${membership.tenant_id}|${membership.user_id}|${membership.observation_id}|${membership.valid_from_op}`,
+      structuredClone(membership),
+    );
+    for (const assessment of assessments) {
+      this.realWorldEventIdentityAssessments.set(
+        `${assessment.tenant_id}|${assessment.user_id}|${assessment.id}`,
+        structuredClone(assessment),
+      );
+    }
+    return structuredClone(event);
+  }
+
   getRealWorldObservation(
     access: RealWorldObservationAccess,
     observationId: string,
@@ -182,18 +276,27 @@ export class InMemoryStorage implements Storage {
 
   listRealWorldObservations(
     access: RealWorldObservationAccess,
-    opts: { sourceMemoryId?: string; sourceWriteEventId?: string; includeRetracted?: boolean } = {},
+    opts: {
+      sourceMemoryId?: string;
+      sourceWriteEventId?: string;
+      includeRetracted?: boolean;
+      limit?: number;
+    } = {},
   ): EventObservation[] {
     return [...this.realWorldObservations.values()]
       .filter((item) => this.canAccessRealWorldObservation(item, access))
       .filter((item) => !opts.sourceMemoryId || item.source_memory_id === opts.sourceMemoryId)
       .filter((item) => !opts.sourceWriteEventId || item.source_write_event_id === opts.sourceWriteEventId)
       .filter((item) => opts.includeRetracted === true || item.retracted_at === null)
-      .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+      .slice(0, realWorldReadLimit(opts.limit))
       .map((item) => structuredClone(item));
   }
 
-  listRealWorldEventOperations(access: RealWorldObservationAccess): RealWorldEventOperation[] {
+  listRealWorldEventOperations(
+    access: RealWorldObservationAccess,
+    opts: RealWorldEventReadOptions = {},
+  ): RealWorldEventOperation[] {
     return [...this.realWorldEventOperations.values()]
       .filter((item) => {
         const observation = this.realWorldObservations.get(
@@ -201,8 +304,205 @@ export class InMemoryStorage implements Storage {
         );
         return observation !== undefined && this.canAccessRealWorldObservation(observation, access);
       })
-      .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+      .slice(0, realWorldReadLimit(opts.limit))
       .map((item) => structuredClone(item));
+  }
+
+  getRealWorldEventOperation(
+    access: RealWorldObservationAccess,
+    operationId: string,
+  ): RealWorldEventOperation | null {
+    const operation = [...this.realWorldEventOperations.values()].find((item) =>
+      item.tenant_id === access.tenantId
+      && item.user_id === access.userId
+      && item.id === operationId);
+    if (!operation) return null;
+    const observation = this.realWorldObservations.get(
+      `${operation.tenant_id}|${operation.user_id}|${operation.observation_id}`,
+    );
+    return observation && this.canAccessRealWorldObservation(observation, access)
+      ? structuredClone(operation)
+      : null;
+  }
+
+  listRealWorldEvents(
+    access: RealWorldObservationAccess,
+    opts: RealWorldEventReadOptions = {},
+  ): RealWorldEvent[] {
+    return [...this.realWorldEvents.values()]
+      .filter((event) => this.canAccessRealWorldEvent(event, access))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+      .slice(0, realWorldReadLimit(opts.limit))
+      .map((event) => structuredClone(event));
+  }
+
+  getRealWorldEvent(
+    access: RealWorldObservationAccess,
+    eventId: string,
+  ): RealWorldEvent | null {
+    const event = this.realWorldEvents.get(
+      this.realWorldEventKey(access.tenantId, access.userId, eventId),
+    );
+    return event && this.canAccessRealWorldEvent(event, access) ? structuredClone(event) : null;
+  }
+
+  listRealWorldEventMemberships(
+    access: RealWorldObservationAccess,
+    opts: { eventId?: string; includeInactive?: boolean; limit?: number } = {},
+  ): RealWorldEventMembership[] {
+    const selectedEvent = opts.eventId
+      ? this.realWorldEvents.get(this.realWorldEventKey(access.tenantId, access.userId, opts.eventId))
+      : undefined;
+    const accessibleEvents = new Set(selectedEvent && this.canAccessRealWorldEvent(selectedEvent, access)
+      ? [selectedEvent.id]
+      : this.listRealWorldEvents(access, { limit: opts.limit }).map((event) => event.id));
+    return [...this.realWorldEventMemberships.values()]
+      .filter((membership) => accessibleEvents.has(membership.event_id))
+      .filter((membership) => !opts.eventId || membership.event_id === opts.eventId)
+      .filter((membership) => opts.includeInactive === true || membership.valid_to_op === null)
+      .sort((a, b) => a.observation_id.localeCompare(b.observation_id)
+        || a.valid_from_op.localeCompare(b.valid_from_op))
+      .slice(0, realWorldReadLimit(opts.limit))
+      .map((membership) => structuredClone(membership));
+  }
+
+  listRealWorldEventIdentityAssessments(
+    access: RealWorldObservationAccess,
+    opts: RealWorldEventReadOptions = {},
+  ): EventIdentityAssessment[] {
+    const accessibleEvents = new Set(this.listRealWorldEvents(access, opts).map((event) => event.id));
+    return [...this.realWorldEventIdentityAssessments.values()]
+      .filter((assessment) => assessment.tenant_id === access.tenantId
+        && assessment.user_id === access.userId
+        && assessment.space_id === access.spaceId
+        && assessment.visibility_key === access.visibilityKey
+        && accessibleEvents.has(assessment.left_event_id)
+        && accessibleEvents.has(assessment.right_event_id))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+      .slice(0, realWorldReadLimit(opts.limit))
+      .map((assessment) => structuredClone(assessment));
+  }
+
+  applyRealWorldEventMutation(
+    access: RealWorldObservationAccess,
+    mutation: RealWorldEventMutation,
+  ): RealWorldEventOperation {
+    if (
+      mutation.operation.tenant_id !== access.tenantId
+      || mutation.operation.user_id !== access.userId
+      || mutation.operation.space_id !== access.spaceId
+      || mutation.operation.visibility_key !== access.visibilityKey
+    ) throw new Error("[nemos real-world-events] mutation operation partition mismatch");
+    const operationKey = `${mutation.operation.tenant_id}|${mutation.operation.user_id}|${mutation.operation.idempotency_key}`;
+    const existing = this.realWorldEventOperations.get(operationKey);
+    if (existing) {
+      if (canonicalJson(existing) !== canonicalJson(mutation.operation)) {
+        throw new Error("[nemos real-world-events] idempotency key payload conflict");
+      }
+      return structuredClone(existing);
+    }
+    for (const [eventId, expected] of Object.entries(mutation.expected_revisions)) {
+      const current = this.realWorldEvents.get(this.realWorldEventKey(access.tenantId, access.userId, eventId));
+      if ((current?.revision ?? null) !== expected) {
+        throw new Error(`[nemos real-world-events] revision conflict for ${eventId}`);
+      }
+      if (current && !this.canAccessRealWorldEvent(current, access)) {
+        throw new Error(`[nemos real-world-events] event access denied: ${eventId}`);
+      }
+    }
+    for (const event of mutation.events) {
+      if (
+        event.tenant_id !== access.tenantId
+        || event.user_id !== access.userId
+        || event.space_id !== access.spaceId
+        || event.visibility_key !== access.visibilityKey
+      ) throw new Error("[nemos real-world-events] mutation partition mismatch");
+      if (!Object.prototype.hasOwnProperty.call(mutation.expected_revisions, event.id)) {
+        throw new Error(`[nemos real-world-events] missing expected revision for ${event.id}`);
+      }
+    }
+    const eventsById = new Map(mutation.events.map((event) => [event.id, event]));
+    for (const revision of mutation.revisions) {
+      const event = eventsById.get(revision.event_id);
+      if (
+        !event
+        || revision.tenant_id !== access.tenantId
+        || revision.user_id !== access.userId
+        || revision.revision !== event.revision
+        || revision.canonical_json !== canonicalJson(event)
+        || revision.revision_hash !== createHash("sha256").update(revision.canonical_json).digest("hex")
+      ) throw new Error(`[nemos real-world-events] invalid revision for ${revision.event_id}`);
+    }
+    if (mutation.revisions.length !== mutation.events.length) {
+      throw new Error("[nemos real-world-events] every mutated event requires one revision");
+    }
+    for (const membership of mutation.memberships) {
+      const target = eventsById.get(membership.event_id)
+        ?? this.realWorldEvents.get(this.realWorldEventKey(access.tenantId, access.userId, membership.event_id));
+      if (
+        membership.tenant_id !== access.tenantId
+        || membership.user_id !== access.userId
+        || !target
+        || target.space_id !== access.spaceId
+        || target.visibility_key !== access.visibilityKey
+      ) throw new Error(`[nemos real-world-events] membership target denied: ${membership.event_id}`);
+      const observation = this.realWorldObservations.get(
+        `${membership.tenant_id}|${membership.user_id}|${membership.observation_id}`,
+      );
+      if (
+        !observation
+        || observation.retracted_at !== null
+        || !this.canAccessRealWorldObservation(observation, access)
+      ) {
+        throw new Error(`[nemos real-world-events] observation access denied: ${membership.observation_id}`);
+      }
+    }
+    const eventBackup = structuredClone([...this.realWorldEvents.entries()]);
+    const revisionBackup = structuredClone([...this.realWorldEventRevisions.entries()]);
+    const membershipBackup = structuredClone([...this.realWorldEventMemberships.entries()]);
+    const operationBackup = structuredClone([...this.realWorldEventOperations.entries()]);
+    try {
+      for (const event of mutation.events) {
+        this.realWorldEvents.set(
+          this.realWorldEventKey(event.tenant_id, event.user_id, event.id),
+          structuredClone(event),
+        );
+      }
+      for (const revision of mutation.revisions) {
+        this.realWorldEventRevisions.set(
+          `${revision.tenant_id}|${revision.user_id}|${revision.event_id}|${revision.revision}`,
+          structuredClone(revision),
+        );
+      }
+      const moved = new Set(mutation.memberships.map((membership) => membership.observation_id));
+      for (const membership of this.realWorldEventMemberships.values()) {
+        if (
+          membership.tenant_id === access.tenantId
+          && membership.user_id === access.userId
+          && moved.has(membership.observation_id)
+          && membership.valid_to_op === null
+        ) membership.valid_to_op = mutation.operation.id;
+      }
+      for (const membership of mutation.memberships) {
+        this.realWorldEventMemberships.set(
+          `${membership.tenant_id}|${membership.user_id}|${membership.observation_id}|${membership.valid_from_op}`,
+          structuredClone(membership),
+        );
+      }
+      this.realWorldEventOperations.set(operationKey, structuredClone(mutation.operation));
+      return structuredClone(mutation.operation);
+    } catch (error) {
+      this.realWorldEvents.clear();
+      this.realWorldEventRevisions.clear();
+      this.realWorldEventMemberships.clear();
+      this.realWorldEventOperations.clear();
+      for (const [key, value] of eventBackup) this.realWorldEvents.set(key, value);
+      for (const [key, value] of revisionBackup) this.realWorldEventRevisions.set(key, value);
+      for (const [key, value] of membershipBackup) this.realWorldEventMemberships.set(key, value);
+      for (const [key, value] of operationBackup) this.realWorldEventOperations.set(key, value);
+      throw error;
+    }
   }
 
   retractRealWorldObservationsBySource(
@@ -239,6 +539,51 @@ export class InMemoryStorage implements Storage {
         `${tenantId}|${userId}|${operation.idempotency_key}`,
         operation,
       );
+      const affectedEventIds = new Set<string>();
+      for (const membership of this.realWorldEventMemberships.values()) {
+        if (
+          membership.tenant_id === tenantId
+          && membership.user_id === userId
+          && membership.observation_id === observation.id
+          && membership.valid_to_op === null
+        ) {
+          membership.valid_to_op = operation.id;
+          affectedEventIds.add(membership.event_id);
+        }
+      }
+      for (const eventId of affectedEventIds) {
+        const eventKey = this.realWorldEventKey(tenantId, userId, eventId);
+        const event = this.realWorldEvents.get(eventKey);
+        if (!event) continue;
+        const hasActive = [...this.realWorldEventMemberships.values()].some((membership) => {
+          if (membership.event_id !== eventId || membership.valid_to_op !== null) return false;
+          const sourceObservation = this.realWorldObservations.get(
+            `${tenantId}|${userId}|${membership.observation_id}`,
+          );
+          return sourceObservation?.retracted_at === null;
+        });
+        const next = {
+          ...event,
+          status: hasActive ? event.status : "retracted" as const,
+          revision: event.revision + 1,
+          updated_at: retractedAt,
+        };
+        this.realWorldEvents.set(eventKey, next);
+        const body = canonicalJson(next);
+        this.realWorldEventRevisions.set(
+          `${tenantId}|${userId}|${eventId}|${next.revision}`,
+          {
+            event_id: eventId,
+            tenant_id: tenantId,
+            user_id: userId,
+            revision: next.revision,
+            canonical_json: body,
+            revision_hash: createHash("sha256").update(body).digest("hex"),
+            operation_id: operation.id,
+            created_at: retractedAt,
+          },
+        );
+      }
       changed += 1;
     }
     return changed;
@@ -1483,5 +1828,9 @@ export class InMemoryStorage implements Storage {
     this.realWorldObservations.clear();
     this.realWorldObservationKeys.clear();
     this.realWorldEventOperations.clear();
+    this.realWorldEvents.clear();
+    this.realWorldEventRevisions.clear();
+    this.realWorldEventMemberships.clear();
+    this.realWorldEventIdentityAssessments.clear();
   }
 }

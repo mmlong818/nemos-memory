@@ -1265,7 +1265,7 @@ export interface NemosConfig {
 export type RealWorldEventMode = "off" | "shadow" | "read";
 
 export interface RealWorldEventsConfig {
-  /** Defaults to off. Alpha 28 accepts read for forward compatibility but does not expose a reader. */
+  /** Defaults to off. Alpha 29 exposes only an isolated shadow audit surface. */
   mode?: RealWorldEventMode;
   vocabularyVersion?: number;
   resolverVersion?: string;
@@ -1361,8 +1361,49 @@ export interface EventObservation {
   retracted_at: string | null;
 }
 
+export type EventOccurrenceState = "completed" | "planned" | "cancelled" | "negated" | "unknown";
+export type EventIdentityDecision = "same" | "possible" | "distinct";
+
+export interface EventIdentityAssessment {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  space_id: string;
+  visibility_key: string;
+  left_event_id: string;
+  right_event_id: string;
+  decision: EventIdentityDecision;
+  score: number;
+  reasons: string[];
+  resolver_version: string;
+  created_at: string;
+}
+
+export interface RealWorldEventRevision {
+  event_id: string;
+  tenant_id: string;
+  user_id: string;
+  revision: number;
+  canonical_json: string;
+  revision_hash: string;
+  operation_id: string;
+  created_at: string;
+}
+
+export interface RealWorldEventMembership {
+  observation_id: string;
+  event_id: string;
+  tenant_id: string;
+  user_id: string;
+  valid_from_op: string;
+  valid_to_op: string | null;
+}
+
 export type RealWorldEventOperationKind =
   | "APPEND_OBSERVATION"
+  | "MERGE_EVENTS"
+  | "SPLIT_EVENT"
+  | "REVERT_OPERATION"
   | "RETRACT_OBSERVATION"
   | "DELETE_SOURCE";
 
@@ -1378,6 +1419,34 @@ export interface RealWorldEventOperation {
   idempotency_key: string;
   resolver_version: string;
   created_at: string;
+  payload_json?: string;
+}
+
+export interface RealWorldEventCandidateWrite {
+  observation: EventObservation;
+  operation: RealWorldEventOperation;
+  event: RealWorldEvent;
+  revision: RealWorldEventRevision;
+  membership: RealWorldEventMembership;
+  assessments: EventIdentityAssessment[];
+  expected_event_revision: number | null;
+}
+
+export interface RealWorldEventMutation {
+  operation: RealWorldEventOperation;
+  expected_revisions: Record<string, number | null>;
+  events: RealWorldEvent[];
+  revisions: RealWorldEventRevision[];
+  memberships: RealWorldEventMembership[];
+}
+
+export interface RealWorldEventShadowDiagnostic {
+  events: RealWorldEvent[];
+  observations: EventObservation[];
+  memberships: RealWorldEventMembership[];
+  identity_assessments: EventIdentityAssessment[];
+  operations: RealWorldEventOperation[];
+  projection_version: string;
 }
 
 export const LIFECYCLE_ALGORITHM_VERSION = "0.7.1-alpha.1";

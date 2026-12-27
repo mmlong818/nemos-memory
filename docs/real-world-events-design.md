@@ -1,12 +1,14 @@
-# 独立真实世界事件层设计（alpha.28：Phase A 部分实现，其余为提案）
+# 独立真实世界事件层设计（alpha.29：shadow 投影与可逆审计开发中，其余为提案）
 
-> 当前实现状态：alpha.28 已实现内部 `EventObservation` / operation 类型、追加式 `real_world_*` SQLite 表、等价的内存存储，以及来源观测的 `off` / `shadow` 接线。`shadow` 在原有 archival 或 derived memory 成功提交后记录确定性、幂等的来源观测；忘记或失效的已观测来源可被逻辑撤回。观测只保存来源、命名空间、可见性分区、粗粒度时间、版本和操作元数据，不复制 memory 正文。
+> 当前实现状态：alpha.29 延续 alpha.28 的独立 `real_world_*` 存储与 `off` / `shadow` 接线，并在 shadow 中为 archival 原文加入受控词表的确定性候选抽取。候选可写入 `RealWorldEvent` 投影、revision、observation membership 和同分区 identity assessment；评估只记录 `same` / `possible` / `distinct`，不会自动归并。忘记或失效来源时会逻辑撤回 observation、关闭 active membership，并在无剩余 active 支持时撤回投影。事件表不复制 memory 正文。
 >
-> 尚未实现：本文后续描述的 `RealWorldEvent` 投影、revision/membership/relation 物化、事件解析与归并/拆分、完整删除闭包、worker/lease/cursor/dead-letter 行为、重放、公开事件 API、事件统计和事件 reader 仍是设计提案。当前 `mode: "read"` 只是前向兼容保留值，不开放读取能力，也不得被理解为事件层已可用于生产读取。
+> 当前接口：`nemos.realWorldEventShadow()` 仅在 `mode: "shadow"` 下返回实验性审计面。`diagnose(access)` 查看一个授权分区；`merge`、`split` 与 `revert` 接受幂等键、预期 revision 和原因，使用 operation manifest 与存储事务执行显式变更。`access` 必须由宿主从可信认证上下文构造，包含 tenant、user、space、visibility partition 与 viewer；它不是允许客户端任意填写的权限票据。
 >
-> 兼容性与开关：默认 `features.realWorldEvents.mode` 为 `"off"`，不写 observation/operation。显式设为 `"shadow"` 时只旁路写入独立存储，不额外请求模型；失败记录警告，不阻断旧 ingest/recall，也不参与旧 reader 的候选、排序、正文、`maxResults`、token 预算、时间答案或现有 `event_count`。关闭开关即可停止新的事件层写入，无须回写或迁移现有五层记忆。
+> 兼容性与开关：默认 `features.realWorldEvents.mode` 为 `"off"`，不写 observation、projection 或 operation。显式设为 `"shadow"` 时只旁路写入独立存储，不额外请求模型；失败记录警告，不阻断旧 ingest/recall，也不参与旧 reader 的候选、排序、正文、`maxResults`、token 预算、时间答案或现有 `event_count`。`mode: "read"` 仍只是保留值，不开放事件 reader。关闭开关可停止新的事件层写入，无须回写或迁移现有五层记忆。
 >
-> 配置示例：`features: { realWorldEvents: { mode: "shadow", resolverVersion: "source-shadow-v1" } }`。alpha.28 的事件表及 storage 方法属于实验性内部边界；表中已有 shadow 元数据不会因切回 `off` 自动物理删除。
+> 配置与调用示例：`features: { realWorldEvents: { mode: "shadow", resolverVersion: "identity-shadow-v2" } }`；随后通过 `const audit = nemos.realWorldEventShadow()`，并以宿主授权的 `access` 调用 `audit.diagnose(access)`。显式变更可调用 `audit.merge(access, ids, { idempotencyKey, reason, expectedRevisions })`，再以返回的 operation ID 调用 `audit.revert(...)`。
+>
+> 已知限制：确定性抽取只覆盖当前受控动作和时间表达，日期为粗粒度投影；尚无自动 merge、完整删除闭包、关系投影、worker/lease/cursor/dead-letter 行为、重放、统计或生产事件 reader。可逆操作已有内存与 SQLite 的基础回归，并覆盖 CAS、分区隔离、撤回和重开幂等，但多实例并发、故障注入及本文定量门槛仍未验收；access 构造也没有稳定的高层 helper。alpha.29 的表、投影格式和审计 API 均为实验性边界，切回 `off` 不会自动物理删除已有 shadow 数据。
 
 ## 1. 目标与边界
 
@@ -286,13 +288,17 @@ features: {
 6. 提交后再发指标。进程在提交前崩溃则整批回滚；提交后崩溃则因 idempotency key 重试无副作用。
 7. 失败按确定性退避重试；达到上限写 dead letter，不推进越过失败 observation 的分区水位，除非操作员显式 quarantine。
 
-### 7.3 归并判定
+### 7.3 当前同一性评估与未来归并判定
 
-归并采用“硬阻断 + 可解释评分”，不允许 LLM 单票决定：
+alpha.29 当前只生成可解释的 identity assessment，不自动 merge。只有以下条件同时满足时才判为 `same`：tenant/user/space/visibility 分区和 event type 相同；两侧都不是 negated；occurrence state 相同；时间起止完全一致；至少一个 resolved participant 相同；两侧非空 `identity_anchor` 完全一致。锚点由来源子句做 NFKC 与小写规范化后，去掉日期、第一人称代词、通用事件动作/状态词、次数和泛化词，仅保留长度至少为 2 的去重词元并与 event type 一起哈希；锚点缺失或不一致只能得到 `possible`，不能凭相同日期和主体判为 `same`。
+
+当前硬阻断包括：分区或 event type 不同、negated observation、确定不相交的时间、resolved 主体明确不同，以及同一 source write event 中明确不同的 occurrence ordinal。状态不同返回 `possible`，由人工复核；identity assessment 本身不移动 membership。
+
+未来自动归并仍采用“硬阻断 + 可解释评分”，不允许 LLM 单票决定：
 
 硬阻断包括：分区不同、互斥 event type、明确不同 occurrence ordinal、时间区间确定不相交且不属于可持续事件、关键参与者明确不同、任一观测已 retract/delete。
 
-候选评分只使用版本化特征：event type、时间区间重叠、稳定实体、位置、强属性和来源独立性。自动 merge 需同时满足：
+候选评分只使用版本化特征：event type、时间区间重叠、稳定实体、同一性锚点、位置、强属性和来源独立性。未来自动 merge 需同时满足：
 
 - 无硬阻断；
 - 至少两个独立强特征，其中至少一个为时间或 resolved entity；
@@ -300,7 +306,7 @@ features: {
 - 最佳候选与次佳候选有最小 margin；
 - 不会把两个明确 ordinal 合并。
 
-未达到阈值时创建 candidate event 或 `duplicates_candidate` 关系，不做 merge。所有决策写明 feature vector、阈值和 resolver version。
+未达到阈值时创建 candidate event 或 `duplicates_candidate` 关系，不做 merge。所有决策写明 feature vector、阈值和 resolver version。该自动 merge 流程及阈值在 alpha.29 尚未实现；当前 merge 只能由显式审计操作触发。
 
 ## 8. 可逆归并、拆分与纠错
 
@@ -570,4 +576,4 @@ interface EventCountResult {
 5. 历史数据回填默认只应生成低置信 candidate observation，是否允许管理员提升为 confirmed 需产品决策。
 6. 事件 API 是否属于 `UserMemory` 或独立 `EventStore` 门面需在公共 API 稳定性评审后决定；为避免误用，本文倾向独立门面。
 
-在上述问题和验收门槛完成前，真实世界事件层应保持 **未实现、默认 off、shadow 优先、与旧 reader 隔离**。
+在上述问题和验收门槛完成前，真实世界事件层应保持 **实验性部分实现、默认 off、仅受控 shadow、与旧 reader 隔离**；不得把 alpha.29 的候选投影、identity assessment 或显式可逆审计操作描述为生产级事件读取与自动归并能力。

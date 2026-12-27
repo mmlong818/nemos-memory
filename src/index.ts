@@ -10,12 +10,23 @@
 
 // 重新导出公共类型（调用方 IDE intellisense 友好）
 export * from "./types.js";
-export type { Storage, RealWorldObservationAccess } from "./storage.js";
+export type { Storage, RealWorldObservationAccess, RealWorldEventReadOptions } from "./storage.js";
 export { SqliteStorage, InMemoryStorage } from "./storage.js";
 
 // 公开类
 export { Nemos } from "./nemos.js";
 export { UserMemory } from "./user-memory.js";
+export {
+  REAL_WORLD_EVENT_ALPHA29_VERSION,
+  REAL_WORLD_EVENT_PROJECTION_VERSION,
+  RealWorldEventShadowAudit,
+  assessEventIdentity,
+  extractEventCandidates,
+  type ShadowMergeOptions,
+  type ShadowSplitOptions,
+  type ShadowRevertOptions,
+  type ShadowDiagnosticOptions,
+} from "./real-world-event-alpha29.js";
 
 // v0.8：五层可见性辅助函数
 export {

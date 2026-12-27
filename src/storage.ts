@@ -6,6 +6,7 @@
 export type {
   Storage,
   RealWorldObservationAccess,
+  RealWorldEventReadOptions,
   ArchivalIntegrityCandidate,
   EmbeddingMetadata,
   IngestQueueRow,

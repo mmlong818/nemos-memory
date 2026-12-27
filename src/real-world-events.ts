@@ -10,12 +10,21 @@ import type {
   RealWorldEventOperation,
   RealWorldEventMode,
 } from "./types.js";
+import {
+  REAL_WORLD_EVENT_ALPHA29_VERSION,
+  RealWorldEventShadowAudit,
+  buildCandidateEvent,
+  buildIdentityAssessments,
+  eventRevision,
+  extractEventCandidates,
+  trustedAccessForMemory,
+} from "./real-world-event-alpha29.js";
 import { nowIso } from "./utils/id.js";
 import { visibilityKey } from "./visibility.js";
 
 export const REAL_WORLD_EVENT_SCHEMA_VERSION = 1;
 export const REAL_WORLD_EVENT_EXTRACTOR_VERSION = "0.7.5-alpha.28";
-export const DEFAULT_REAL_WORLD_EVENT_RESOLVER_VERSION = "source-shadow-v1";
+export const DEFAULT_REAL_WORLD_EVENT_RESOLVER_VERSION = "identity-shadow-v2";
 
 function digest(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
@@ -40,6 +49,7 @@ export function resolveRealWorldEventMode(config: NemosConfig): RealWorldEventMo
 export class RealWorldEventShadowObserver {
   readonly mode: RealWorldEventMode;
   private readonly resolverVersion: string;
+  private readonly audit: RealWorldEventShadowAudit;
 
   constructor(
     private readonly storage: Storage,
@@ -49,6 +59,14 @@ export class RealWorldEventShadowObserver {
     this.mode = resolveRealWorldEventMode(config);
     this.resolverVersion = config.features?.realWorldEvents?.resolverVersion
       ?? DEFAULT_REAL_WORLD_EVENT_RESOLVER_VERSION;
+    this.audit = new RealWorldEventShadowAudit(storage, this.resolverVersion);
+  }
+
+  auditSurface(): RealWorldEventShadowAudit {
+    if (this.mode !== "shadow") {
+      throw new Error("[nemos real-world-events] shadow audit requires mode='shadow'");
+    }
+    return this.audit;
   }
 
   observeCommitted(tenantId: string, userId: string, memory: Memory): void {
@@ -101,11 +119,95 @@ export class RealWorldEventShadowObserver {
         created_at: createdAt,
       };
       this.storage.insertRealWorldObservation(observation, operation);
+      this.observeCandidates(tenantId, userId, memory);
     } catch (error) {
       this.log("warn", "[nemos real-world-events] shadow observation failed", {
         err: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  private observeCandidates(tenantId: string, userId: string, memory: Memory): void {
+    const candidates = extractEventCandidates(memory, userId);
+    if (candidates.length === 0) return;
+    const access = trustedAccessForMemory(tenantId, userId, memory);
+    const sourceWriteEventId = memory.archival_ref ?? memory.id;
+    const eventSeq = this.storage.getEventMetadata(sourceWriteEventId)?.event_seq ?? 0;
+    candidates.forEach((candidate, index) => {
+      const idempotencyKey = digest({
+        tenant_id: tenantId,
+        user_id: userId,
+        source_memory_id: memory.id,
+        source_write_event_id: sourceWriteEventId,
+        fragment: candidate.fragment,
+        occurrence_ordinal: candidate.occurrenceOrdinal,
+        extractor_version: REAL_WORLD_EVENT_ALPHA29_VERSION,
+      });
+      const observationId = `rwo:${idempotencyKey}`;
+      const observation: EventObservation = {
+        id: observationId,
+        tenant_id: tenantId,
+        user_id: userId,
+        space_id: memory.scope,
+        visibility_key: visibilityKey(memory, userId),
+        source_memory_id: memory.id,
+        source_write_event_id: sourceWriteEventId,
+        source_fragment: candidate.fragment,
+        direction: candidate.direction,
+        asserted_event_type: candidate.eventType,
+        asserted_time: candidate.time,
+        asserted_participants: candidate.participants,
+        asserted_attributes: {
+          occurrence_state: candidate.occurrenceState,
+          action_key: candidate.actionKey,
+        },
+        occurrence_ordinal: candidate.occurrenceOrdinal,
+        extractor: "nemos-deterministic-event-candidate",
+        extractor_version: REAL_WORLD_EVENT_ALPHA29_VERSION,
+        source_trust_tier: memory.trust_tier ?? 2,
+        idempotency_key: idempotencyKey,
+        created_at: memory.created_at,
+        retracted_at: null,
+      };
+      const operation: RealWorldEventOperation = {
+        id: `rwo-op:${digest({ kind: "APPEND_OBSERVATION", observation_id: observationId })}`,
+        tenant_id: tenantId,
+        user_id: userId,
+        space_id: memory.scope,
+        visibility_key: observation.visibility_key,
+        kind: "APPEND_OBSERVATION",
+        observation_id: observationId,
+        source_memory_id: memory.id,
+        idempotency_key: `append:${idempotencyKey}`,
+        resolver_version: this.resolverVersion,
+        created_at: memory.created_at,
+        payload_json: canonicalJson({ candidate_index: index, occurrence_state: candidate.occurrenceState }),
+      };
+      if (candidate.occurrenceState === "negated") {
+        this.storage.insertRealWorldObservation(observation, operation);
+        return;
+      }
+      const event = buildCandidateEvent(observation, candidate, eventSeq, this.resolverVersion);
+      const assessments = buildIdentityAssessments(
+        this.storage.listRealWorldEvents(access), event, this.resolverVersion,
+      );
+      this.storage.insertRealWorldEventCandidate({
+        observation,
+        operation,
+        event,
+        revision: eventRevision(event, operation.id),
+        membership: {
+          observation_id: observation.id,
+          event_id: event.id,
+          tenant_id: tenantId,
+          user_id: userId,
+          valid_from_op: operation.id,
+          valid_to_op: null,
+        },
+        assessments,
+        expected_event_revision: null,
+      });
+    });
   }
 
   retractSource(tenantId: string, userId: string, sourceMemoryId: string): void {

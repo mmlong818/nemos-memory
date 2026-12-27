@@ -12,6 +12,7 @@ export type {
   Storage,
   StorageNamespace,
   RealWorldObservationAccess,
+  RealWorldEventReadOptions,
   ArchivalIntegrityCandidate,
   EmbeddingMetadata,
   IdentityMemoryStateChange,

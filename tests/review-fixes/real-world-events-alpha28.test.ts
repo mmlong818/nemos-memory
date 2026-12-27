@@ -37,23 +37,22 @@ for (const backend of ["memory", "sqlite"] as const) {
       const syncObservations = nemos.raw().storage.listRealWorldObservations(
         accessFor("sync-user", sync.archival),
       );
-      assert.equal(syncObservations.length, 1 + sync.derived.length);
+      assert.ok(syncObservations.length >= 1 + sync.derived.length);
       assert.equal(counter.calls, syncCalls);
-      assert.ok(syncObservations.every((item) => item.asserted_event_type === "other"));
-      assert.ok(syncObservations.every((item) => Object.keys(item.asserted_attributes).length === 0));
-      assert.ok(syncObservations.every((item) => item.asserted_participants.length === 0));
+      const sourceObservations = syncObservations.filter((item) => item.extractor === "nemos-source-shadow");
+      assert.ok(sourceObservations.every((item) => item.asserted_event_type === "other"));
+      assert.ok(sourceObservations.every((item) => Object.keys(item.asserted_attributes).length === 0));
+      assert.ok(sourceObservations.every((item) => item.asserted_participants.length === 0));
 
       const handle = await nemos.forUser("background-user").ingest(
         "Today the Beta review completed.",
         { background: true },
       );
-      assert.equal(
-        nemos.raw().storage.listRealWorldObservations(
-          accessFor("background-user", handle.archival),
-        ).length,
-        1,
-        "archival observation must be committed before background extraction",
+      const beforeBackground = nemos.raw().storage.listRealWorldObservations(
+        accessFor("background-user", handle.archival),
       );
+      assert.ok(beforeBackground.length >= 1, "archival observations must be committed before background extraction");
+      assert.ok(beforeBackground.every((item) => item.source_memory_id === handle.archival.id));
       await nemos.runWorkerTick();
       assert.equal(counter.calls, 2);
       const status = await nemos.waitForIngest(handle.id, 1000);
@@ -203,7 +202,7 @@ for (const backend of ["memory", "sqlite"] as const) {
       const storage = nemos.raw().storage;
       const access = accessFor("closure-user", result.archival);
       const before = storage.listRealWorldObservations(access);
-      assert.equal(before.length, 1 + result.derived.length);
+      assert.ok(before.length >= 1 + result.derived.length);
       assert.ok(before.some((item) => item.source_memory_id !== result.archival.id));
 
       assert.equal(storage.retractRealWorldObservationsBySource(

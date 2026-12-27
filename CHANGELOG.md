@@ -1,8 +1,19 @@
 # Changelog
 
-## 0.7.5-alpha.28
+## 0.7.5-alpha.29
 
 This is the current local source version and has not been published. No benchmark result or performance claim is attached to it.
+
+- Added deterministic shadow candidate extraction from archival text for a controlled set of English and Chinese event actions, occurrence states, occurrence counts, participants, and day-level time expressions. Extraction issues no additional model request and remains outside the existing reader.
+- Added isolated candidate `RealWorldEvent` projections with revision history, observation memberships, and same-partition identity assessments. Assessments classify pairs as `same`, `possible`, or `distinct` but do not automatically merge them.
+- Added the experimental `nemos.realWorldEventShadow()` audit surface for explicit `diagnose`, `merge`, `split`, and `revert` operations. Mutations use caller-provided idempotency keys, expected revisions, reversible manifests, namespace checks, and storage transactions.
+- Kept `features.realWorldEvents.mode` off by default. The audit surface requires `shadow`; the reserved `read` value still exposes no event reader. Existing recall, search, context rendering, temporal answers, packet budgets, and bounded event counting do not read these projections.
+- Kept source text out of event tables. Source removal or inactivity retracts observations, closes active memberships, and retracts projections with no remaining active support.
+- This remains an experimental shadow implementation: automatic merge, complete deletion closure, relation projection, replay, workers, statistics, a production event reader, and stable access-construction helpers are not implemented. Reversible operations have basic in-memory and SQLite regression coverage, but multi-instance concurrency, fault injection, and quantitative acceptance coverage remain incomplete.
+
+## 0.7.5-alpha.28
+
+This was a local source version and was not published. No benchmark result or performance claim is attached to it.
 
 - Added the first, storage-only phase of the independent real-world event layer: internal source-observation types, additive `real_world_*` SQLite tables, equivalent in-memory storage, and append/retraction operation records.
 - Kept the feature disabled by default. With `features.realWorldEvents.mode: "shadow"`, committed archival and derived memories create deterministic, idempotent source observations after the existing write path commits, without another model request.

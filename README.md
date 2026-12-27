@@ -8,13 +8,13 @@ Nemos Memory 面向 AI 助理、Agent、陪伴应用和个人知识工具。它�
 
 项目以嵌入式 TypeScript SDK 交付，默认数据存储为本机 SQLite。应用可以直接接入，不需要另行部署向量数据库或记忆服务器。
 
-> 当前本地源码版本：`0.7.5-alpha.28`，尚未发布。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。alpha.28 实现了独立真实世界事件层的首个存储阶段：默认关闭；显式启用 `shadow` 后，在现有写入成功后为归档及派生记忆记录幂等的来源观测和追加/撤回操作，不额外请求模型。它不会物化真实事件，不提供事件 reader、事件查询或事件统计，也不改变现有召回、时间答案和 alpha.27 的有界 `event_count`。该包保持 `private`。
+> 当前本地源码版本：`0.7.5-alpha.29`，尚未发布。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。alpha.29 在默认关闭的独立真实世界事件层中加入实验性的 shadow 候选投影、身份评估和可逆审计操作。它不提供事件 reader、事件查询或统计，也不改变现有召回、时间答案和 alpha.27 的有界 `event_count`。该包保持 `private`。
 
 长内容分块抽取的 `features.extractionConcurrency` 默认值为 `3`。使用自定义模型函数时，该函数需要支持并发调用；如果函数内部使用共享可变状态，请将 `extractionConcurrency` 设为 `1`，恢复串行抽取。
 
 ### 真实世界事件 shadow（实验性）
 
-默认配置等价于 `features.realWorldEvents.mode: "off"`：SDK 不写入事件观测，旧的五层记忆与 reader 行为保持不变。需要旁路检查来源观测时，可显式启用：
+默认配置等价于 `features.realWorldEvents.mode: "off"`：SDK 不写入事件观测或投影，旧的五层记忆与 reader 行为保持不变。显式启用 `shadow` 后，SDK 在原有写入成功后旁路记录来源观测；对 archival 原文中受控的中英文动作词、完成/计划/取消/否定状态、明确日期及 today/yesterday 与对应中文相对日期做确定性候选抽取，不额外请求模型：
 
 ```typescript
 const nemos = new Nemos({
@@ -22,15 +22,34 @@ const nemos = new Nemos({
   features: {
     realWorldEvents: {
       mode: "shadow",
-      resolverVersion: "source-shadow-v1",
+      resolverVersion: "identity-shadow-v2",
     },
   },
 });
 ```
 
-shadow 观测存放在与五层记忆分离的 `real_world_*` 存储中。当前记录只包含 tenant/user、scope、可见性分区、来源 memory/write-event ID、粗粒度时间、版本和操作元数据，不复制记忆正文，也不代表现实事件已经得到确认或归并。shadow 写入失败只记录警告，不应阻断原有 ingest/recall；遗忘或后续失效的已观测来源会被逻辑撤回。
+shadow 数据存放在与五层记忆分离的 `real_world_*` 存储中。alpha.29 可为确定性候选写入 `RealWorldEvent` 投影、revision、observation membership 及同分区身份评估；身份评估只给出 `same`、`possible` 或 `distinct` 诊断，不会自动归并事件。记录保存来源片段位置和结构化元数据，不复制 memory 正文，也不宣称投影是已验证的客观事实。shadow 写入失败只记录警告，不应阻断原有 ingest/recall；遗忘或后续失效的已观测来源会被逻辑撤回，并关闭相应 active membership。
 
-alpha.28 尚未实现 `RealWorldEvent` 投影、事件归并/拆分、完整删除传播、事件 worker、重放、公开事件 API、事件统计或事件 reader。`mode: "read"` 仅为前向兼容保留值，当前不会开放读取能力；应用应保持默认 `off`，或仅在接受实验性内部存储和 API 仍可能变化时使用 `shadow`。事件层的表和内部存储接口不应被当作稳定公共契约。
+`nemos.realWorldEventShadow()` 仅在 `mode: "shadow"` 下可用，返回隔离的实验性审计面：`diagnose(access)` 查看当前分区快照；`merge(access, ids, options)`、`split(access, id, groups, options)` 和 `revert(access, operationId, options)` 使用幂等键、预期 revision、操作清单与存储事务执行显式可逆变更。例如：
+
+```typescript
+const events = nemos.realWorldEventShadow();
+const snapshot = events.diagnose(access); // access 必须来自宿主可信授权层
+
+const operation = events.merge(access, [leftId, rightId], {
+  idempotencyKey: "review-merge-001",
+  reason: "人工确认两个候选描述同一次事项",
+  expectedRevisions: { [leftId]: 1, [rightId]: 1 },
+});
+
+events.revert(access, operation.id, {
+  idempotencyKey: "review-revert-001",
+  reason: "复核后撤销归并",
+  expectedRevisions: currentRevisions,
+});
+```
+
+`access` 是包含 tenant、user、space、visibility partition 和 viewer 的 `RealWorldObservationAccess`；宿主必须从已认证上下文构造，不能接受客户端任意指定。当前没有自动 merge、完整删除闭包、事件 worker、重放、关系投影、统计或生产级事件 reader。可逆操作已有内存与 SQLite 的基础回归覆盖，但多实例并发、故障注入和设计文档中的定量验收仍未完成。`mode: "read"` 仍只是保留值，不开放读取能力。内部表、投影格式与审计 API 均可能变化，应用应保持默认 `off`，或仅将 `shadow` 用于受控检查。
 
 ## 为什么需要 Nemos Memory
 
@@ -78,7 +97,7 @@ Nemos Memory 围绕这些问题设计。它把“发生过的内容”和“系�
 
 ## 正式评测
 
-`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.28` 本地源码尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
+`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.29` 本地源码尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
 
 | 产品 | 总准确率 | 六类任务平均 | 拒答准确率 | 端到端耗时 P50 |
 |---|---:|---:|---:|---:|

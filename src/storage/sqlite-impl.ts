@@ -9,6 +9,7 @@
 // - FTS5 虚表 nemos_fts 加速 BM25 search
 
 import Database from "better-sqlite3";
+import { createHash } from "node:crypto";
 import {
   canView,
   defaultVisibility,
@@ -22,6 +23,7 @@ import {
   type ClaimIndexEntry,
   type EventMetadata,
   type EventObservation,
+  type EventIdentityAssessment,
   type EmbeddingIntegrityRecord,
   type IngestStatus,
   type Layer,
@@ -34,6 +36,11 @@ import {
   type IdentityOperation,
   type ReflectionState,
   type RealWorldEventOperation,
+  type RealWorldEvent,
+  type RealWorldEventCandidateWrite,
+  type RealWorldEventMembership,
+  type RealWorldEventMutation,
+  type RealWorldEventRevision,
   type RecallTimeRange,
   type Storyline,
   type StorylinePatch,
@@ -48,6 +55,7 @@ import type {
   Storage,
   StorageNamespace,
   RealWorldObservationAccess,
+  RealWorldEventReadOptions,
   StorylineQuery,
 } from "./types.js";
 import { applyMigrations, tryLoadSqliteVec } from "./schema.js";
@@ -78,6 +86,10 @@ import type {
 import type { ProspectivePatch } from "./types.js";
 import { memorySearchTokens } from "../memory-text.js";
 import { parseMemoryTimestamp } from "../memory-time.js";
+
+function realWorldReadLimit(value: number | undefined): number {
+  return Math.max(1, Math.min(500, Number.isInteger(value) ? value! : 200));
+}
 
 export class SqliteStorage implements Storage {
   private readonly db: Database.Database;
@@ -122,10 +134,13 @@ export class SqliteStorage implements Storage {
         SELECT * FROM real_world_observations
         WHERE tenant_id=? AND user_id=? AND idempotency_key=?
       `).get(observation.tenant_id, observation.user_id, observation.idempotency_key);
-      const existingOperation = this.db.prepare(`
+      const existingOperationRow = this.db.prepare(`
         SELECT * FROM real_world_event_operations
         WHERE tenant_id=? AND user_id=? AND idempotency_key=?
-      `).get(operation.tenant_id, operation.user_id, operation.idempotency_key) as RealWorldEventOperation | undefined;
+      `).get(operation.tenant_id, operation.user_id, operation.idempotency_key);
+      const existingOperation = existingOperationRow
+        ? this.rowToRealWorldOperation(existingOperationRow)
+        : undefined;
       if (existingRow || existingOperation) {
         if (!existingRow || !existingOperation) {
           throw new Error("[nemos real-world-events] incomplete idempotent write");
@@ -176,6 +191,61 @@ export class SqliteStorage implements Storage {
     });
   }
 
+  insertRealWorldEventCandidate(write: RealWorldEventCandidateWrite): RealWorldEvent {
+    const { observation, operation, event, revision, membership, assessments } = write;
+    if (
+      event.tenant_id !== observation.tenant_id
+      || event.user_id !== observation.user_id
+      || event.space_id !== observation.space_id
+      || event.visibility_key !== observation.visibility_key
+      || revision.event_id !== event.id
+      || revision.revision !== event.revision
+      || membership.observation_id !== observation.id
+      || membership.event_id !== event.id
+      || revision.canonical_json !== canonicalJson(event)
+      || revision.revision_hash !== createHash("sha256").update(revision.canonical_json).digest("hex")
+    ) throw new Error("[nemos real-world-events] candidate bundle mismatch");
+    return this.transaction(() => {
+      const operationRow = this.db.prepare(`
+        SELECT * FROM real_world_event_operations
+        WHERE tenant_id=? AND user_id=? AND idempotency_key=?
+      `).get(operation.tenant_id, operation.user_id, operation.idempotency_key);
+      if (operationRow) {
+        const existingOperation = this.rowToRealWorldOperation(operationRow);
+        if (canonicalJson(existingOperation) !== canonicalJson(operation)) {
+          throw new Error("[nemos real-world-events] idempotency key payload conflict");
+        }
+        this.insertRealWorldObservation(observation, operation);
+        return this.getRealWorldEventRaw(event.tenant_id, event.user_id, event.id) ?? event;
+      }
+      const current = this.getRealWorldEventRaw(event.tenant_id, event.user_id, event.id);
+      if ((current?.revision ?? null) !== write.expected_event_revision) {
+        throw new Error(`[nemos real-world-events] revision conflict for ${event.id}`);
+      }
+      for (const assessment of assessments) {
+        if (
+          assessment.tenant_id !== event.tenant_id
+          || assessment.user_id !== event.user_id
+          || assessment.space_id !== event.space_id
+          || assessment.visibility_key !== event.visibility_key
+        ) throw new Error("[nemos real-world-events] assessment partition mismatch");
+      }
+      this.insertRealWorldObservation(observation, operation);
+      this.upsertRealWorldEvent(event);
+      this.insertRealWorldEventRevision(revision);
+      this.db.prepare(`
+        INSERT INTO real_world_event_memberships (
+          observation_id, event_id, tenant_id, user_id, valid_from_op, valid_to_op
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `).run(
+        membership.observation_id, membership.event_id, membership.tenant_id,
+        membership.user_id, membership.valid_from_op, membership.valid_to_op,
+      );
+      for (const assessment of assessments) this.insertRealWorldIdentityAssessment(assessment);
+      return event;
+    });
+  }
+
   getRealWorldObservation(
     access: RealWorldObservationAccess,
     observationId: string,
@@ -193,7 +263,12 @@ export class SqliteStorage implements Storage {
 
   listRealWorldObservations(
     access: RealWorldObservationAccess,
-    opts: { sourceMemoryId?: string; sourceWriteEventId?: string; includeRetracted?: boolean } = {},
+    opts: {
+      sourceMemoryId?: string;
+      sourceWriteEventId?: string;
+      includeRetracted?: boolean;
+      limit?: number;
+    } = {},
   ): EventObservation[] {
     let sql = "SELECT * FROM real_world_observations WHERE tenant_id=? AND user_id=? AND space_id=? AND visibility_key=?";
     const params: unknown[] = [
@@ -208,20 +283,25 @@ export class SqliteStorage implements Storage {
       params.push(opts.sourceWriteEventId);
     }
     if (opts.includeRetracted !== true) sql += " AND retracted_at IS NULL";
-    sql += " ORDER BY created_at, id";
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ?";
+    params.push(realWorldReadLimit(opts.limit));
     return (this.db.prepare(sql).all(...params) as unknown[])
       .map((row) => this.rowToRealWorldObservation(row))
       .filter((observation) => this.canAccessRealWorldObservation(observation, access));
   }
 
-  listRealWorldEventOperations(access: RealWorldObservationAccess): RealWorldEventOperation[] {
-    const operations = this.db.prepare(`
+  listRealWorldEventOperations(
+    access: RealWorldObservationAccess,
+    opts: RealWorldEventReadOptions = {},
+  ): RealWorldEventOperation[] {
+    const operations = (this.db.prepare(`
       SELECT * FROM real_world_event_operations
       WHERE tenant_id=? AND user_id=? AND space_id=? AND visibility_key=?
-      ORDER BY created_at, id
+      ORDER BY created_at DESC, id DESC LIMIT ?
     `).all(
       access.tenantId, access.userId, access.spaceId, access.visibilityKey,
-    ) as RealWorldEventOperation[];
+      realWorldReadLimit(opts.limit),
+    ) as unknown[]).map((row) => this.rowToRealWorldOperation(row));
     return operations.filter((operation) => {
       const row = this.db.prepare(`
         SELECT * FROM real_world_observations
@@ -229,6 +309,213 @@ export class SqliteStorage implements Storage {
       `).get(operation.tenant_id, operation.user_id, operation.observation_id);
       return row !== undefined
         && this.canAccessRealWorldObservation(this.rowToRealWorldObservation(row), access);
+    });
+  }
+
+  getRealWorldEventOperation(
+    access: RealWorldObservationAccess,
+    operationId: string,
+  ): RealWorldEventOperation | null {
+    const row = this.db.prepare(`
+      SELECT * FROM real_world_event_operations
+      WHERE tenant_id=? AND user_id=? AND space_id=? AND visibility_key=? AND id=?
+    `).get(
+      access.tenantId, access.userId, access.spaceId, access.visibilityKey, operationId,
+    );
+    if (!row) return null;
+    const operation = this.rowToRealWorldOperation(row);
+    const observationRow = this.db.prepare(`
+      SELECT * FROM real_world_observations
+      WHERE tenant_id=? AND user_id=? AND id=?
+    `).get(operation.tenant_id, operation.user_id, operation.observation_id);
+    return observationRow
+      && this.canAccessRealWorldObservation(this.rowToRealWorldObservation(observationRow), access)
+      ? operation
+      : null;
+  }
+
+  listRealWorldEvents(
+    access: RealWorldObservationAccess,
+    opts: RealWorldEventReadOptions = {},
+  ): RealWorldEvent[] {
+    const rows = this.db.prepare(`
+      SELECT projection_json FROM real_world_events
+      WHERE tenant_id=? AND user_id=? AND space_id=? AND visibility_key=?
+      ORDER BY created_at DESC, id DESC LIMIT ?
+    `).all(
+      access.tenantId, access.userId, access.spaceId, access.visibilityKey,
+      realWorldReadLimit(opts.limit),
+    ) as Array<{ projection_json: string }>;
+    return rows.map((row) => JSON.parse(row.projection_json) as RealWorldEvent)
+      .filter((event) => this.canAccessRealWorldEvent(event, access));
+  }
+
+  getRealWorldEvent(
+    access: RealWorldObservationAccess,
+    eventId: string,
+  ): RealWorldEvent | null {
+    const event = this.getRealWorldEventRaw(access.tenantId, access.userId, eventId);
+    return event && this.canAccessRealWorldEvent(event, access) ? event : null;
+  }
+
+  listRealWorldEventMemberships(
+    access: RealWorldObservationAccess,
+    opts: { eventId?: string; includeInactive?: boolean; limit?: number } = {},
+  ): RealWorldEventMembership[] {
+    const selectedEvent = opts.eventId
+      ? this.getRealWorldEventRaw(access.tenantId, access.userId, opts.eventId)
+      : null;
+    const eventIds = new Set(selectedEvent && this.canAccessRealWorldEvent(selectedEvent, access)
+      ? [selectedEvent.id]
+      : this.listRealWorldEvents(access, { limit: opts.limit }).map((event) => event.id));
+    let sql = `SELECT * FROM real_world_event_memberships WHERE tenant_id=? AND user_id=?`;
+    const params: unknown[] = [access.tenantId, access.userId];
+    if (opts.eventId) {
+      sql += ` AND event_id=?`;
+      params.push(opts.eventId);
+    }
+    if (opts.includeInactive !== true) sql += ` AND valid_to_op IS NULL`;
+    sql += ` ORDER BY observation_id, valid_from_op LIMIT ?`;
+    params.push(realWorldReadLimit(opts.limit));
+    return (this.db.prepare(sql).all(...params) as RealWorldEventMembership[])
+      .filter((membership) => eventIds.has(membership.event_id));
+  }
+
+  listRealWorldEventIdentityAssessments(
+    access: RealWorldObservationAccess,
+    opts: RealWorldEventReadOptions = {},
+  ): EventIdentityAssessment[] {
+    const eventIds = new Set(this.listRealWorldEvents(access, opts).map((event) => event.id));
+    const rows = this.db.prepare(`
+      SELECT * FROM real_world_event_identity_assessments
+      WHERE tenant_id=? AND user_id=? AND space_id=? AND visibility_key=?
+      ORDER BY created_at DESC, id DESC LIMIT ?
+    `).all(
+      access.tenantId, access.userId, access.spaceId, access.visibilityKey,
+      realWorldReadLimit(opts.limit),
+    ) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: row.id as string,
+      tenant_id: row.tenant_id as string,
+      user_id: row.user_id as string,
+      space_id: row.space_id as string,
+      visibility_key: row.visibility_key as string,
+      left_event_id: row.left_event_id as string,
+      right_event_id: row.right_event_id as string,
+      decision: row.decision as EventIdentityAssessment["decision"],
+      score: row.score as number,
+      reasons: JSON.parse(row.reasons_json as string) as string[],
+      resolver_version: row.resolver_version as string,
+      created_at: row.created_at as string,
+    })).filter((assessment) => eventIds.has(assessment.left_event_id)
+      && eventIds.has(assessment.right_event_id));
+  }
+
+  applyRealWorldEventMutation(
+    access: RealWorldObservationAccess,
+    mutation: RealWorldEventMutation,
+  ): RealWorldEventOperation {
+    return this.transaction(() => {
+      if (
+        mutation.operation.tenant_id !== access.tenantId
+        || mutation.operation.user_id !== access.userId
+        || mutation.operation.space_id !== access.spaceId
+        || mutation.operation.visibility_key !== access.visibilityKey
+      ) throw new Error("[nemos real-world-events] mutation operation partition mismatch");
+      const existingRow = this.db.prepare(`
+        SELECT * FROM real_world_event_operations
+        WHERE tenant_id=? AND user_id=? AND idempotency_key=?
+      `).get(
+        mutation.operation.tenant_id,
+        mutation.operation.user_id,
+        mutation.operation.idempotency_key,
+      );
+      if (existingRow) {
+        const existing = this.rowToRealWorldOperation(existingRow);
+        if (canonicalJson(existing) !== canonicalJson(mutation.operation)) {
+          throw new Error("[nemos real-world-events] idempotency key payload conflict");
+        }
+        return existing;
+      }
+      for (const [eventId, expected] of Object.entries(mutation.expected_revisions)) {
+        const current = this.getRealWorldEventRaw(access.tenantId, access.userId, eventId);
+        if ((current?.revision ?? null) !== expected) {
+          throw new Error(`[nemos real-world-events] revision conflict for ${eventId}`);
+        }
+        if (current && !this.canAccessRealWorldEvent(current, access)) {
+          throw new Error(`[nemos real-world-events] event access denied: ${eventId}`);
+        }
+      }
+      for (const event of mutation.events) {
+        if (
+          event.tenant_id !== access.tenantId
+          || event.user_id !== access.userId
+          || event.space_id !== access.spaceId
+          || event.visibility_key !== access.visibilityKey
+        ) throw new Error("[nemos real-world-events] mutation partition mismatch");
+        if (!Object.prototype.hasOwnProperty.call(mutation.expected_revisions, event.id)) {
+          throw new Error(`[nemos real-world-events] missing expected revision for ${event.id}`);
+        }
+      }
+      const eventsById = new Map(mutation.events.map((event) => [event.id, event]));
+      for (const revision of mutation.revisions) {
+        const event = eventsById.get(revision.event_id);
+        if (
+          !event
+          || revision.tenant_id !== access.tenantId
+          || revision.user_id !== access.userId
+          || revision.revision !== event.revision
+          || revision.canonical_json !== canonicalJson(event)
+          || revision.revision_hash !== createHash("sha256").update(revision.canonical_json).digest("hex")
+        ) throw new Error(`[nemos real-world-events] invalid revision for ${revision.event_id}`);
+      }
+      if (mutation.revisions.length !== mutation.events.length) {
+        throw new Error("[nemos real-world-events] every mutated event requires one revision");
+      }
+      for (const membership of mutation.memberships) {
+        const target = eventsById.get(membership.event_id)
+          ?? this.getRealWorldEventRaw(access.tenantId, access.userId, membership.event_id);
+        if (
+          membership.tenant_id !== access.tenantId
+          || membership.user_id !== access.userId
+          || !target
+          || target.space_id !== access.spaceId
+          || target.visibility_key !== access.visibilityKey
+        ) throw new Error(`[nemos real-world-events] membership target denied: ${membership.event_id}`);
+        const row = this.db.prepare(`
+          SELECT * FROM real_world_observations
+          WHERE tenant_id=? AND user_id=? AND id=?
+        `).get(membership.tenant_id, membership.user_id, membership.observation_id);
+        const observation = row ? this.rowToRealWorldObservation(row) : null;
+        if (
+          !observation
+          || observation.retracted_at !== null
+          || !this.canAccessRealWorldObservation(observation, access)
+        ) {
+          throw new Error(`[nemos real-world-events] observation access denied: ${membership.observation_id}`);
+        }
+      }
+      for (const event of mutation.events) this.upsertRealWorldEvent(event);
+      for (const revision of mutation.revisions) this.insertRealWorldEventRevision(revision);
+      const moved = [...new Set(mutation.memberships.map((membership) => membership.observation_id))];
+      for (const observationId of moved) {
+        this.db.prepare(`
+          UPDATE real_world_event_memberships SET valid_to_op=?
+          WHERE tenant_id=? AND user_id=? AND observation_id=? AND valid_to_op IS NULL
+        `).run(mutation.operation.id, access.tenantId, access.userId, observationId);
+      }
+      for (const membership of mutation.memberships) {
+        this.db.prepare(`
+          INSERT INTO real_world_event_memberships (
+            observation_id, event_id, tenant_id, user_id, valid_from_op, valid_to_op
+          ) VALUES (?, ?, ?, ?, ?, ?)
+        `).run(
+          membership.observation_id, membership.event_id, membership.tenant_id,
+          membership.user_id, membership.valid_from_op, membership.valid_to_op,
+        );
+      }
+      this.insertRealWorldOperation(mutation.operation);
+      return mutation.operation;
     });
   }
 
@@ -249,6 +536,10 @@ export class SqliteStorage implements Storage {
       `).all(tenantId, userId, sourceMemoryId, sourceMemoryId) as unknown[])
         .map((row) => this.rowToRealWorldObservation(row));
       for (const observation of active) {
+        const affected = this.db.prepare(`
+          SELECT event_id FROM real_world_event_memberships
+          WHERE tenant_id=? AND user_id=? AND observation_id=? AND valid_to_op IS NULL
+        `).all(tenantId, userId, observation.id) as Array<{ event_id: string }>;
         this.db.prepare(`
           UPDATE real_world_observations SET retracted_at=?
           WHERE tenant_id=? AND user_id=? AND id=? AND retracted_at IS NULL
@@ -266,6 +557,41 @@ export class SqliteStorage implements Storage {
           resolver_version: resolverVersion,
           created_at: retractedAt,
         });
+        const retractOperationId = `rwo-op:retract:${observation.id}`;
+        this.db.prepare(`
+          UPDATE real_world_event_memberships SET valid_to_op=?
+          WHERE tenant_id=? AND user_id=? AND observation_id=? AND valid_to_op IS NULL
+        `).run(retractOperationId, tenantId, userId, observation.id);
+        for (const { event_id: eventId } of affected) {
+          const event = this.getRealWorldEventRaw(tenantId, userId, eventId);
+          if (!event) continue;
+          const remaining = this.db.prepare(`
+            SELECT 1 FROM real_world_event_memberships m
+            JOIN real_world_observations o
+              ON o.tenant_id=m.tenant_id AND o.user_id=m.user_id AND o.id=m.observation_id
+            WHERE m.tenant_id=? AND m.user_id=? AND m.event_id=?
+              AND m.valid_to_op IS NULL AND o.retracted_at IS NULL
+            LIMIT 1
+          `).get(tenantId, userId, eventId);
+          const next: RealWorldEvent = {
+            ...event,
+            status: remaining ? event.status : "retracted",
+            revision: event.revision + 1,
+            updated_at: retractedAt,
+          };
+          this.upsertRealWorldEvent(next);
+          const body = canonicalJson(next);
+          this.insertRealWorldEventRevision({
+            event_id: eventId,
+            tenant_id: tenantId,
+            user_id: userId,
+            revision: next.revision,
+            canonical_json: body,
+            revision_hash: createHash("sha256").update(body).digest("hex"),
+            operation_id: retractOperationId,
+            created_at: retractedAt,
+          });
+        }
       }
       return active.length;
     });
@@ -303,12 +629,12 @@ export class SqliteStorage implements Storage {
     this.db.prepare(`
       INSERT OR IGNORE INTO real_world_event_operations (
         id, tenant_id, user_id, space_id, visibility_key, kind, observation_id,
-        source_memory_id, idempotency_key, resolver_version, created_at
+        source_memory_id, idempotency_key, resolver_version, created_at, payload_json
       ) VALUES (
         @id, @tenant_id, @user_id, @space_id, @visibility_key, @kind, @observation_id,
-        @source_memory_id, @idempotency_key, @resolver_version, @created_at
+        @source_memory_id, @idempotency_key, @resolver_version, @created_at, @payload_json
       )
-    `).run(operation);
+    `).run({ ...operation, payload_json: operation.payload_json ?? null });
   }
 
   private rowToRealWorldObservation(row: unknown): EventObservation {
@@ -339,6 +665,73 @@ export class SqliteStorage implements Storage {
     };
   }
 
+  private rowToRealWorldOperation(row: unknown): RealWorldEventOperation {
+    const value = row as Record<string, unknown>;
+    const operation = { ...value } as unknown as RealWorldEventOperation;
+    if (value.payload_json === null || value.payload_json === undefined) delete operation.payload_json;
+    return operation;
+  }
+
+  private getRealWorldEventRaw(
+    tenantId: string,
+    userId: string,
+    eventId: string,
+  ): RealWorldEvent | null {
+    const row = this.db.prepare(`
+      SELECT projection_json FROM real_world_events
+      WHERE tenant_id=? AND user_id=? AND id=?
+    `).get(tenantId, userId, eventId) as { projection_json: string } | undefined;
+    return row ? JSON.parse(row.projection_json) as RealWorldEvent : null;
+  }
+
+  private upsertRealWorldEvent(event: RealWorldEvent): void {
+    this.db.prepare(`
+      INSERT INTO real_world_events (
+        id, tenant_id, user_id, space_id, visibility_key, status, event_type,
+        projection_json, revision, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(tenant_id, user_id, id) DO UPDATE SET
+        space_id=excluded.space_id,
+        visibility_key=excluded.visibility_key,
+        status=excluded.status,
+        event_type=excluded.event_type,
+        projection_json=excluded.projection_json,
+        revision=excluded.revision,
+        updated_at=excluded.updated_at
+    `).run(
+      event.id, event.tenant_id, event.user_id, event.space_id, event.visibility_key,
+      event.status, event.event_type, canonicalJson(event), event.revision,
+      event.created_at, event.updated_at,
+    );
+  }
+
+  private insertRealWorldEventRevision(revision: RealWorldEventRevision): void {
+    this.db.prepare(`
+      INSERT INTO real_world_event_revisions (
+        event_id, tenant_id, user_id, revision, canonical_json, revision_hash,
+        operation_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      revision.event_id, revision.tenant_id, revision.user_id, revision.revision,
+      revision.canonical_json, revision.revision_hash, revision.operation_id,
+      revision.created_at,
+    );
+  }
+
+  private insertRealWorldIdentityAssessment(assessment: EventIdentityAssessment): void {
+    this.db.prepare(`
+      INSERT OR IGNORE INTO real_world_event_identity_assessments (
+        id, tenant_id, user_id, space_id, visibility_key, left_event_id,
+        right_event_id, decision, score, reasons_json, resolver_version, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      assessment.id, assessment.tenant_id, assessment.user_id, assessment.space_id,
+      assessment.visibility_key, assessment.left_event_id, assessment.right_event_id,
+      assessment.decision, assessment.score, JSON.stringify(assessment.reasons),
+      assessment.resolver_version, assessment.created_at,
+    );
+  }
+
   private canAccessRealWorldObservation(
     observation: EventObservation,
     access: RealWorldObservationAccess,
@@ -356,6 +749,27 @@ export class SqliteStorage implements Storage {
       && visibilityKey(source, access.userId) === access.visibilityKey
       && canView(source.visibility, access.viewer)
       && (access.includeSensitive === true || source.sensitive !== true);
+  }
+
+  private canAccessRealWorldEvent(
+    event: RealWorldEvent,
+    access: RealWorldObservationAccess,
+  ): boolean {
+    if (
+      event.tenant_id !== access.tenantId
+      || event.user_id !== access.userId
+      || event.space_id !== access.spaceId
+      || event.visibility_key !== access.visibilityKey
+    ) return false;
+    const rows = this.db.prepare(`
+      SELECT o.* FROM real_world_event_memberships m
+      JOIN real_world_observations o
+        ON o.tenant_id=m.tenant_id AND o.user_id=m.user_id AND o.id=m.observation_id
+      WHERE m.tenant_id=? AND m.user_id=? AND m.event_id=?
+    `).all(event.tenant_id, event.user_id, event.id) as unknown[];
+    return rows.some((row) => this.canAccessRealWorldObservation(
+      this.rowToRealWorldObservation(row), access,
+    ));
   }
 
   insert(tenantId: string, userId: string, m: Memory): Memory {

@@ -793,6 +793,7 @@ function applyV05Migrations(db: Database.Database): void {
       idempotency_key TEXT NOT NULL,
       resolver_version TEXT NOT NULL,
       created_at TEXT NOT NULL,
+      payload_json TEXT,
       PRIMARY KEY (tenant_id, user_id, id),
       UNIQUE (tenant_id, user_id, idempotency_key)
     );
@@ -820,6 +821,7 @@ function applyV05Migrations(db: Database.Database): void {
       revision INTEGER NOT NULL,
       canonical_json TEXT NOT NULL,
       revision_hash TEXT NOT NULL,
+      operation_id TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
       PRIMARY KEY (tenant_id, user_id, event_id, revision)
     );
@@ -869,7 +871,41 @@ function applyV05Migrations(db: Database.Database): void {
       created_at TEXT NOT NULL,
       PRIMARY KEY (tenant_id, user_id, id)
     );
+    CREATE TABLE IF NOT EXISTS real_world_event_identity_assessments (
+      id TEXT NOT NULL,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      space_id TEXT NOT NULL,
+      visibility_key TEXT NOT NULL,
+      left_event_id TEXT NOT NULL,
+      right_event_id TEXT NOT NULL,
+      decision TEXT NOT NULL,
+      score REAL NOT NULL,
+      reasons_json TEXT NOT NULL,
+      resolver_version TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_rwe_identity_partition
+      ON real_world_event_identity_assessments(
+        tenant_id, user_id, space_id, visibility_key, created_at, id
+      );
   `);
+
+  const operationColumns = new Set(
+    (db.prepare(`PRAGMA table_info(real_world_event_operations)`).all() as Array<{ name: string }>)
+      .map((row) => row.name),
+  );
+  if (!operationColumns.has("payload_json")) {
+    db.exec(`ALTER TABLE real_world_event_operations ADD COLUMN payload_json TEXT`);
+  }
+  const revisionColumns = new Set(
+    (db.prepare(`PRAGMA table_info(real_world_event_revisions)`).all() as Array<{ name: string }>)
+      .map((row) => row.name),
+  );
+  if (!revisionColumns.has("operation_id")) {
+    db.exec(`ALTER TABLE real_world_event_revisions ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''`);
+  }
 }
 
 /**
