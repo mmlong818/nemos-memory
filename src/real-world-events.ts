@@ -3,12 +3,14 @@ import { canonicalJson } from "./claims.js";
 import type { Storage } from "./storage.js";
 import type {
   EventObservation,
+  EventIdentityAssessment,
   EventTime,
   LLMProvider,
   LogLevel,
   Memory,
   NemosConfig,
   RealWorldEventOperation,
+  RealWorldEvent,
   RealWorldEventMode,
 } from "./types.js";
 import {
@@ -22,6 +24,11 @@ import {
   REAL_WORLD_EVENT_ALPHA30_VERSION,
   extractSemanticEventCandidates,
 } from "./real-world-event-alpha30.js";
+import {
+  REAL_WORLD_EVENT_ALPHA31_VERSION,
+  adjudicateSemanticIdentityPair,
+  type SemanticIdentityPairSide,
+} from "./real-world-event-alpha31.js";
 import { nowIso } from "./utils/id.js";
 import { visibilityKey } from "./visibility.js";
 
@@ -140,7 +147,7 @@ export class RealWorldEventShadowObserver {
         created_at: createdAt,
       };
       this.storage.insertRealWorldObservation(observation, operation);
-      this.observeCandidates(tenantId, userId, memory, extraction.candidates);
+      await this.observeCandidates(tenantId, userId, memory, extraction.candidates);
     } catch (error) {
       this.log("warn", "[nemos real-world-events] shadow observation failed", {
         err: error instanceof Error ? error.message : String(error),
@@ -148,17 +155,23 @@ export class RealWorldEventShadowObserver {
     }
   }
 
-  private observeCandidates(
+  private async observeCandidates(
     tenantId: string,
     userId: string,
     memory: Memory,
     candidates: Awaited<ReturnType<typeof extractSemanticEventCandidates>>["candidates"],
-  ): void {
+  ): Promise<void> {
     if (candidates.length === 0) return;
     const access = trustedAccessForMemory(tenantId, userId, memory);
     const sourceWriteEventId = memory.archival_ref ?? memory.id;
     const eventSeq = this.storage.getEventMetadata(sourceWriteEventId)?.event_seq ?? 0;
-    candidates.forEach((candidate, index) => {
+    const identityConfig = this.config.features?.realWorldEvents?.semanticIdentity;
+    const extractionConfig = this.config.features?.realWorldEvents?.semanticExtraction;
+    const identityEnabled = identityConfig?.mode === "llm" && extractionConfig?.mode === "llm";
+    let identityBudget = identityEnabled
+      ? Math.max(0, Math.min(4, Math.floor(identityConfig.maxPairsPerWrite ?? 1)))
+      : 0;
+    for (const [index, candidate] of candidates.entries()) {
       const idempotencyKey = digest({
         tenant_id: tenantId,
         user_id: userId,
@@ -220,12 +233,29 @@ export class RealWorldEventShadowObserver {
       };
       if (candidate.occurrenceState === "negated") {
         this.storage.insertRealWorldObservation(observation, operation);
-        return;
+        continue;
       }
       const event = buildCandidateEvent(observation, candidate, eventSeq, this.resolverVersion);
-      const assessments = buildIdentityAssessments(
-        this.storage.listRealWorldEvents(access), event, this.resolverVersion,
+      const existingEvents = this.storage.listRealWorldEvents(access);
+      let assessments = buildIdentityAssessments(
+        existingEvents, event, this.resolverVersion,
       );
+      if (identityBudget > 0) {
+        const result = await this.adjudicatePossibleIdentities(
+          access,
+          memory,
+          observation,
+          event,
+          existingEvents,
+          assessments,
+          identityBudget,
+          extractionConfig?.provider ?? this.llm,
+          identityConfig?.timeoutMs,
+          extractionConfig?.allowSensitive,
+        );
+        assessments = result.assessments;
+        identityBudget -= result.modelCalls;
+      }
       this.storage.insertRealWorldEventCandidate({
         observation,
         operation,
@@ -242,7 +272,90 @@ export class RealWorldEventShadowObserver {
         assessments,
         expected_event_revision: null,
       });
+    }
+  }
+
+  private identitySideForEvent(
+    access: ReturnType<typeof trustedAccessForMemory>,
+    event: RealWorldEvent,
+  ): SemanticIdentityPairSide | null {
+    const memberships = this.storage.listRealWorldEventMemberships(access, {
+      eventId: event.id,
+      limit: 20,
     });
+    for (const membership of memberships) {
+      const observation = this.storage.getRealWorldObservation(access, membership.observation_id);
+      if (!observation?.source_fragment || observation.retracted_at !== null) continue;
+      const source = this.storage.get(
+        event.tenant_id,
+        event.user_id,
+        "archival",
+        observation.source_memory_id,
+      );
+      if (
+        !source
+        || source.scope !== event.space_id
+        || visibilityKey(source, event.user_id) !== event.visibility_key
+      ) continue;
+      return {
+        event,
+        observation,
+        source: { content: source.content, sensitive: source.sensitive },
+      };
+    }
+    return null;
+  }
+
+  private async adjudicatePossibleIdentities(
+    access: ReturnType<typeof trustedAccessForMemory>,
+    memory: Memory,
+    observation: EventObservation,
+    candidate: RealWorldEvent,
+    existingEvents: RealWorldEvent[],
+    assessments: EventIdentityAssessment[],
+    budget: number,
+    provider: LLMProvider,
+    timeoutMs: number | undefined,
+    allowSensitive: boolean | undefined,
+  ): Promise<{ assessments: EventIdentityAssessment[]; modelCalls: number }> {
+    const candidateSide: SemanticIdentityPairSide = {
+      event: candidate,
+      observation,
+      source: { content: memory.content, sensitive: memory.sensitive },
+    };
+    const byId = new Map(existingEvents.map((event) => [event.id, event]));
+    let modelCalls = 0;
+    const resolved: EventIdentityAssessment[] = [];
+    for (const assessment of assessments) {
+      if (assessment.decision !== "possible" || modelCalls >= budget) {
+        resolved.push(assessment);
+        continue;
+      }
+      const existingId = assessment.left_event_id === candidate.id
+        ? assessment.right_event_id
+        : assessment.left_event_id;
+      const existing = byId.get(existingId);
+      const existingSide = existing ? this.identitySideForEvent(access, existing) : null;
+      if (!existingSide) {
+        resolved.push(assessment);
+        continue;
+      }
+      const result = await adjudicateSemanticIdentityPair({
+        left: existingSide,
+        right: candidateSide,
+      }, { provider, timeoutMs, allowSensitive });
+      if (result.usedModel) modelCalls += 1;
+      resolved.push({
+        ...assessment,
+        decision: result.decision,
+        score: result.confidence,
+        reasons: [...assessment.reasons, ...result.reasons],
+        resolver_version: result.usedModel
+          ? `${assessment.resolver_version}+${REAL_WORLD_EVENT_ALPHA31_VERSION}`
+          : assessment.resolver_version,
+      });
+    }
+    return { assessments: resolved, modelCalls };
   }
 
   retractSource(tenantId: string, userId: string, sourceMemoryId: string): void {

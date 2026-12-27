@@ -56,8 +56,8 @@ test("alpha30 local extraction is conservative for stative text, time conflicts,
   assert.ok(repairs.every((item) => item.quantity === 3));
 });
 
-test("alpha30 structured provider accepts only source-grounded fields", async () => {
-  const memory = archival("llm", "Mina launched Orion on 2026-03-10.");
+test("alpha31 structured provider adds only source-grounded events missing from local", async () => {
+  const memory = archival("llm", "Mina launches Orion on 2026-03-10.");
   let calls = 0;
   const provider = {
     name: "injected-semantic-test",
@@ -69,7 +69,7 @@ test("alpha30 structured provider accepts only source-grounded fields", async ()
           evidence: memory.content,
           start: 0,
           end: memory.content.length,
-          predicate: "launched",
+          predicate: "launches",
           subject: "Mina",
           objects: ["Orion"],
           state: "completed",
@@ -83,6 +83,29 @@ test("alpha30 structured provider accepts only source-grounded fields", async ()
           objects: ["Fabricated Corp"],
           state: "completed",
         },
+        {
+          evidence: memory.content,
+          predicate: "launches",
+          subject: "Nobody",
+          objects: ["Orion"],
+          state: "completed",
+        },
+        {
+          evidence: memory.content,
+          predicate: "launches",
+          subject: "Mina",
+          objects: ["Orion"],
+          state: "completed",
+          quantity: 2,
+        },
+        {
+          evidence: memory.content,
+          predicate: "launches",
+          subject: "Mina",
+          objects: ["Orion"],
+          state: "completed",
+          time_text: "yesterday",
+        },
       ] });
     },
   };
@@ -93,21 +116,89 @@ test("alpha30 structured provider accepts only source-grounded fields", async ()
   );
   assert.equal(calls, 1);
   assert.equal(result.candidates.filter((item) => item.extractionChannel === "llm").length, 1);
-  assert.equal(result.candidates[0]?.predicate, "launched");
+  assert.equal(result.candidates[0]?.predicate, "launches");
   assert.ok(result.diagnostics.some((item) => item.codes.includes("object_not_grounded")));
+  assert.ok(result.diagnostics.some((item) => item.codes.includes("subject_not_grounded")));
+  assert.ok(result.diagnostics.some((item) => item.codes.includes("quantity_not_grounded")));
+  assert.ok(result.diagnostics.some((item) => item.codes.includes("time_not_grounded")));
 });
 
-test("alpha30 provider failure is isolated and retains deterministic candidates", async () => {
-  const memory = archival("failure", "I attended a meeting on 2026-03-10.");
+test("alpha31 provider failure is isolated and retains complete local candidates", async () => {
+  const memory = archival("failure", "Alice repaired the service. I attended a meeting on 2026-03-10.");
   const result = await extractSemanticEventCandidates(
     memory,
     contextFor(memory, "alice"),
     { provider: { name: "fail", chat: async () => { throw new Error("offline"); } } },
   );
+  assert.equal(result.candidates.length, 2);
+  assert.ok(result.candidates.some((item) => item.predicate === "repaired"));
+  assert.ok(result.candidates.some((item) => item.eventType === "meeting"));
+  assert.ok(result.diagnostics.some((item) => item.codes.includes("channel_failure")));
+  assert.equal(memory.content, "Alice repaired the service. I attended a meeting on 2026-03-10.");
+});
+
+test("alpha31 fuses LLM duplicates into local and rejects conflicting state", async () => {
+  const memory = archival("fusion", "Alice repaired the service on 2026-03-10.");
+  const provider = {
+    name: "fusion",
+    chat: async () => JSON.stringify({ events: [
+      {
+        evidence: memory.content,
+        start: 999,
+        end: 1000,
+        predicate: "repaired",
+        subject: "Alice",
+        objects: ["the service"],
+        state: "completed",
+        quantity: 1,
+        time_text: "2026-03-10",
+      },
+      {
+        evidence: memory.content,
+        predicate: "repaired",
+        subject: "Alice",
+        objects: ["the service"],
+        state: "planned",
+        quantity: 1,
+        time_text: "2026-03-10",
+      },
+    ] }),
+  };
+  const result = await extractSemanticEventCandidates(memory, contextFor(memory, "alice"), { provider });
   assert.equal(result.candidates.length, 1);
-  assert.equal(result.candidates[0]?.eventType, "meeting");
-  assert.deepEqual(result.diagnostics[0]?.codes, ["channel_failure"]);
-  assert.equal(memory.content, "I attended a meeting on 2026-03-10.");
+  assert.equal(result.candidates[0]?.extractionChannel, "local");
+  assert.ok(result.diagnostics.some((item) => item.codes.includes("duplicate_local_candidate")));
+  assert.ok(result.diagnostics.some((item) => item.codes.includes("state_conflict")));
+});
+
+test("alpha31 requires a unique evidence quote and ignores model offsets", async () => {
+  const quote = "Mina launches Orion";
+  const memory = archival("quote", `${quote}. ${quote}.`);
+  let systemPrompt = "";
+  const result = await extractSemanticEventCandidates(memory, contextFor(memory, "alice"), {
+    provider: {
+      name: "quote",
+      chat: async (system) => {
+        systemPrompt = system;
+        return JSON.stringify({ events: [{
+          evidence: quote,
+          start: 0,
+          end: quote.length,
+          predicate: "launches",
+          subject: "Mina",
+          objects: ["Orion"],
+          state: "completed",
+          quantity: 1,
+          time_text: null,
+        }] });
+      },
+    },
+  });
+  assert.deepEqual(result.candidates, []);
+  assert.ok(result.diagnostics.some((item) => item.codes.includes("evidence_not_unique")));
+  assert.equal(systemPrompt.includes('"start"'), false);
+  assert.equal(systemPrompt.includes('"end"'), false);
+  assert.ok(systemPrompt.length < 600);
 });
 
 test("alpha30 never treats created_at as event time and requires a matching authorized partition", async () => {
@@ -184,7 +275,7 @@ test("alpha30 shadow defaults local, calls LLM only by opt-in, and persists diag
     evidence: text,
     start: 0,
     end: text.length,
-    predicate: "launched",
+    predicate: "launches",
     subject: "Mina",
     objects: ["Orion"],
     state: "completed",
@@ -225,7 +316,7 @@ test("alpha30 shadow defaults local, calls LLM only by opt-in, and persists diag
       },
       worker: { manualWorker: true },
     });
-    const llmWrite = await optedIn.forUser("alice").ingest("Mina launched Orion on 2026-03-10.", { skipAnalysis: true });
+    const llmWrite = await optedIn.forUser("alice").ingest("Mina launches Orion on 2026-03-10.", { skipAnalysis: true });
     assert.equal(configuredCalls, 1);
     const llmDiagnostic = optedIn.realWorldEventShadow().diagnose(accessFor("alice", llmWrite.archival));
     assert.ok(llmDiagnostic.observations.some((item) => item.extractor === "nemos-structured-semantic-event-candidate"));

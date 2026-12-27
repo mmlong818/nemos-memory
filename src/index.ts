@@ -33,6 +33,14 @@ export {
   type SemanticEventExtractionContext,
   type SemanticEventExtractionOptions,
 } from "./real-world-event-alpha30.js";
+export {
+  REAL_WORLD_EVENT_ALPHA31_VERSION,
+  adjudicateSemanticIdentityPair,
+  type SemanticIdentityPairInput,
+  type SemanticIdentityPairOptions,
+  type SemanticIdentityPairResult,
+  type SemanticIdentityPairSide,
+} from "./real-world-event-alpha31.js";
 
 // v0.8：五层可见性辅助函数
 export {

@@ -13,7 +13,9 @@ import type {
 } from "./types.js";
 import { visibilityKey } from "./visibility.js";
 
-export const REAL_WORLD_EVENT_ALPHA30_VERSION = "0.7.5-alpha.30";
+export const REAL_WORLD_EVENT_ALPHA31_VERSION = "0.7.5-alpha.31";
+/** @deprecated Use REAL_WORLD_EVENT_ALPHA31_VERSION. */
+export const REAL_WORLD_EVENT_ALPHA30_VERSION = REAL_WORLD_EVENT_ALPHA31_VERSION;
 
 export interface SemanticEventExtractionContext {
   tenantId: string;
@@ -47,9 +49,9 @@ interface RawSemanticCandidate {
   time_text?: string | null;
 }
 
-const SYSTEM_PROMPT = `You extract real-world event assertions from Chinese or English text.
-Return JSON only: {"events":[{"evidence":"exact source substring","start":0,"end":1,"predicate":"short source-grounded verb phrase","subject":"exact source substring","objects":["exact source substring"],"state":"completed|planned|cancelled|negated|unknown","negated":false,"quantity":1,"time_text":"exact source substring or null"}]}.
-Every evidence, subject, object, predicate basis, and time_text must be directly supported by the input. Do not infer names, dates, quantities, identities, or events. Use one event per evidence span. Empty events is valid.`;
+const SYSTEM_PROMPT = `Extract asserted real-world events from Chinese or English.
+JSON only: {"events":[{"evidence":"unique exact quote","predicate":"exact verb phrase","subject":"exact quote","objects":["exact quote"],"state":"completed|planned|cancelled|negated|unknown","quantity":1,"time_text":"exact quote or null"}]}.
+Use only source text. Never infer identity, time, quantity, state, or events. No offsets. Empty events is valid.`;
 
 function hash(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
@@ -183,7 +185,7 @@ function stateFromEvidence(evidence: string, supplied?: EventOccurrenceState, ne
       : /\b(plan(?:ned)?|intend(?:ed)?|will|going to|scheduled?)\b/i.test(evidence) || /计划|打算|准备|将要|预计/.test(evidence)
         ? "planned"
         : "completed";
-  if (negated === true && detected !== "negated") return "unknown";
+  if (negated !== undefined && negated !== (detected === "negated")) return "unknown";
   if (supplied && supplied !== "unknown" && supplied !== detected) return "unknown";
   return detected;
 }
@@ -212,7 +214,7 @@ function normalizePredicate(value: string): string | null {
 function eventTypeForPredicate(predicate: string): string {
   const mappings: Array<[string, RegExp]> = [
     ["medical_encounter", /hospital|clinic|doctor|就诊|看医生|体检|医院/],
-    ["meeting", /meeting|conference|workshop|met|参加.{0,3}会|开会|会议|研讨会/],
+    ["meeting", /attended|meeting|conference|workshop|met|参加.{0,3}会|开会|会议|研讨会/],
     ["purchase", /bought|buy|purchased|ordered|paid|买|购买|下单|付款/],
     ["travel", /travel|flew|flight|departed|飞往|出发|旅行|航班/],
     ["communication", /called|emailed|contacted|messaged|通话|致电|联系|邮件|消息/],
@@ -260,18 +262,113 @@ function aliases(labels: string[]): Record<string, string[]> {
   return result;
 }
 
-function exactSpan(content: string, raw: RawSemanticCandidate): { start: number; end: number } | null {
-  if (!raw.evidence) return null;
-  if (raw.start !== undefined || raw.end !== undefined) {
-    if (!Number.isInteger(raw.start) || !Number.isInteger(raw.end)) return null;
-    if (raw.start! < 0 || raw.end! <= raw.start! || raw.end! > content.length) return null;
-    return content.slice(raw.start, raw.end) === raw.evidence
-      ? { start: raw.start!, end: raw.end! }
-      : null;
+function exactQuoteLocation(content: string, evidence: string): {
+  span: { start: number; end: number } | null;
+  code: "evidence_not_exact" | "evidence_not_unique" | null;
+} {
+  if (!evidence) return { span: null, code: "evidence_not_exact" };
+  const start = content.indexOf(evidence);
+  if (start < 0) return { span: null, code: "evidence_not_exact" };
+  if (content.indexOf(evidence, start + 1) >= 0) return { span: null, code: "evidence_not_unique" };
+  return { span: { start, end: start + evidence.length }, code: null };
+}
+
+function rawShapeError(raw: RawSemanticCandidate): string | null {
+  if (!Array.isArray(raw.objects) && raw.objects !== undefined) return "objects_invalid";
+  if (raw.objects?.some((value) => typeof value !== "string")) return "objects_invalid";
+  if (raw.state !== undefined && !["completed", "planned", "cancelled", "negated", "unknown"].includes(raw.state)) {
+    return "state_invalid";
   }
-  const start = content.indexOf(raw.evidence);
-  if (start < 0 || content.indexOf(raw.evidence, start + 1) >= 0) return null;
-  return { start, end: start + raw.evidence.length };
+  if (raw.negated !== undefined && typeof raw.negated !== "boolean") return "state_invalid";
+  if (raw.quantity !== undefined && (!Number.isInteger(raw.quantity) || raw.quantity < 1 || raw.quantity > 100)) {
+    return "quantity_invalid";
+  }
+  if (raw.time_text !== undefined && raw.time_text !== null) {
+    if (typeof raw.time_text !== "string" || !raw.time_text.trim()) return "time_invalid";
+  }
+  return null;
+}
+
+function nonAssertive(evidence: string): boolean {
+  return /[?？]\s*$/.test(evidence) || /\b(?:if|whether|maybe|perhaps)\b/i.test(evidence) || /如果|假如|是否|也许|可能会/.test(evidence);
+}
+
+function sameSpan(left: SemanticEventCandidate, right: SemanticEventCandidate): boolean {
+  if (left.fragment.start === right.fragment.start && left.fragment.end === right.fragment.end) return true;
+  const normalizeQuote = (value: string): string => value.trim().replace(/[.!?。！？]+$/u, "").trim();
+  return normalizeQuote(left.evidence) === normalizeQuote(right.evidence);
+}
+
+function sameEventKind(left: SemanticEventCandidate, right: SemanticEventCandidate): boolean {
+  return left.eventType === right.eventType
+    || left.predicate === right.predicate;
+}
+
+function candidateConflict(left: SemanticEventCandidate, right: SemanticEventCandidate): boolean {
+  if (left.occurrenceState !== right.occurrenceState || left.quantity !== right.quantity) return true;
+  if (left.time.start && right.time.start && left.time.start !== right.time.start) return true;
+  if (left.time.end && right.time.end && left.time.end !== right.time.end) return true;
+  return false;
+}
+
+function fusionRelation(
+  existing: SemanticEventCandidate[],
+  candidate: SemanticEventCandidate,
+): "append" | "duplicate" | "conflict" {
+  for (const item of existing) {
+    if (!sameSpan(item, candidate) || entityLabel(item.subject) !== entityLabel(candidate.subject)) continue;
+    if (!sameEventKind(item, candidate)) continue;
+    if (candidateConflict(item, candidate)) return "conflict";
+    return "duplicate";
+  }
+  return "append";
+}
+
+function fuseCandidates(
+  base: SemanticEventCandidate[],
+  checked: Array<{ candidate?: SemanticEventCandidate; diagnostic: SemanticEventExtractionDiagnostic }>,
+  duplicateCode: string,
+  conflictCode: string,
+  suppressCoveredSpan = false,
+): { candidates: SemanticEventCandidate[]; diagnostics: SemanticEventExtractionDiagnostic[] } {
+  const candidates = [...base];
+  const diagnostics: SemanticEventExtractionDiagnostic[] = [];
+  for (const item of checked) {
+    if (!item.candidate) {
+      diagnostics.push(item.diagnostic);
+      continue;
+    }
+    const relation = suppressCoveredSpan && candidates.some((candidate) => sameSpan(candidate, item.candidate!))
+      ? "duplicate"
+      : fusionRelation(candidates, item.candidate);
+    if (relation === "append") {
+      candidates.push(item.candidate);
+      diagnostics.push(item.diagnostic);
+      continue;
+    }
+    diagnostics.push({
+      ...item.diagnostic,
+      accepted: false,
+      codes: [relation === "conflict" ? conflictCode : duplicateCode],
+    });
+  }
+  return { candidates, diagnostics };
+}
+
+function locateLegacySpan(content: string, raw: RawSemanticCandidate): { start: number; end: number } | null {
+  if (!Number.isInteger(raw.start) || !Number.isInteger(raw.end)) return null;
+  if (raw.start! < 0 || raw.end! <= raw.start! || raw.end! > content.length) return null;
+  return content.slice(raw.start, raw.end) === raw.evidence ? { start: raw.start!, end: raw.end! } : null;
+}
+
+function exactSpan(content: string, raw: RawSemanticCandidate, channel: "local" | "llm"): {
+  span: { start: number; end: number } | null;
+  code: string | null;
+} {
+  const located = exactQuoteLocation(content, raw.evidence);
+  if (located.span || channel === "llm") return located;
+  const legacy = locateLegacySpan(content, raw);
+  return legacy ? { span: legacy, code: null } : located;
 }
 
 function validateRaw(
@@ -284,8 +381,12 @@ function validateRaw(
   const reject = (code: string): { diagnostic: SemanticEventExtractionDiagnostic } => ({
     diagnostic: { channel, candidate_index: index, accepted: false, codes: [code], fragment: null },
   });
-  const span = exactSpan(memory.content, raw);
-  if (!span) return reject("evidence_not_exact");
+  const shapeError = rawShapeError(raw);
+  if (shapeError) return reject(shapeError);
+  const located = exactSpan(memory.content, raw, channel);
+  if (!located.span) return reject(located.code ?? "evidence_not_exact");
+  const span = located.span;
+  if (nonAssertive(raw.evidence)) return reject("non_assertive_evidence");
   if (!raw.subject || !raw.evidence.includes(raw.subject)) return reject("subject_not_grounded");
   const objects = [...new Set(raw.objects ?? [])];
   if (objects.some((object) => !object || !raw.evidence.includes(object))) return reject("object_not_grounded");
@@ -455,19 +556,47 @@ export async function extractSemanticEventCandidates(
   assertAuthorizedContext(memory, context);
   if (memory.layer !== "archival") return { candidates: [], diagnostics: [] };
   const legacy = extractEventCandidates(memory, context.userId).map((candidate) => fromLegacy(candidate, memory, context));
+  const localChecked = localOpenCandidates(memory)
+    .map((candidate, index) => validateRaw(candidate, memory, context, "local", index));
+  const localFusion = fuseCandidates(
+    legacy,
+    localChecked,
+    "duplicate_local_candidate",
+    "conflicts_with_local_candidate",
+    true,
+  );
+  const localCandidates = dedupe(localFusion.candidates);
   const sensitiveBlocked = memory.sensitive === true && options.provider !== undefined && options.allowSensitive !== true;
   const provider = sensitiveBlocked ? undefined : options.provider;
-  const channel: "local" | "llm" = provider ? "llm" : "local";
-  let raw: RawSemanticCandidate[];
+  const baseDiagnostics: SemanticEventExtractionDiagnostic[] = [
+    ...localFusion.diagnostics,
+    ...(sensitiveBlocked ? [{
+      channel: "llm" as const,
+      candidate_index: -1,
+      accepted: false,
+      codes: ["sensitive_external_blocked"],
+      fragment: null,
+    }] : []),
+  ];
+  if (!provider) {
+    return {
+      candidates: expandQuantities(localCandidates),
+      diagnostics: baseDiagnostics,
+    };
+  }
+  let llmRaw: RawSemanticCandidate[];
   try {
-    raw = provider
-      ? parseModelResponse(await boundedChat(provider, SYSTEM_PROMPT, JSON.stringify({ text: memory.content }), options.timeoutMs))
-      : localOpenCandidates(memory);
+    llmRaw = parseModelResponse(await boundedChat(
+      provider,
+      SYSTEM_PROMPT,
+      JSON.stringify({ text: memory.content }),
+      options.timeoutMs,
+    ));
   } catch (error) {
     return {
-      candidates: legacy,
-      diagnostics: [{
-        channel,
+      candidates: expandQuantities(localCandidates),
+      diagnostics: [...baseDiagnostics, {
+        channel: "llm",
         candidate_index: -1,
         accepted: false,
         codes: ["channel_failure"],
@@ -476,23 +605,15 @@ export async function extractSemanticEventCandidates(
       }],
     };
   }
-  const checked = raw.map((candidate, index) => validateRaw(candidate, memory, context, channel, index));
-  const semantic = checked.flatMap((item) => item.candidate ? [item.candidate] : [])
-    .filter((candidate) => !legacy.some((existing) => (
-      existing.fragment.start === candidate.fragment.start
-      && existing.fragment.end === candidate.fragment.end
-    )));
+  const llmChecked = llmRaw.map((candidate, index) => validateRaw(candidate, memory, context, "llm", index));
+  const llmFusion = fuseCandidates(
+    localCandidates,
+    llmChecked,
+    "duplicate_local_candidate",
+    "conflicts_with_local_candidate",
+  );
   return {
-    candidates: expandQuantities(dedupe([...legacy, ...semantic])),
-    diagnostics: [
-      ...(sensitiveBlocked ? [{
-        channel: "llm" as const,
-        candidate_index: -1,
-        accepted: false,
-        codes: ["sensitive_external_blocked"],
-        fragment: null,
-      }] : []),
-      ...checked.map((item) => item.diagnostic),
-    ],
+    candidates: expandQuantities(dedupe(llmFusion.candidates)),
+    diagnostics: [...baseDiagnostics, ...llmFusion.diagnostics],
   };
 }
