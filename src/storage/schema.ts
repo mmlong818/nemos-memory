@@ -382,11 +382,16 @@ export function applyMigrations(db: Database.Database): void {
       tenant_id   TEXT NOT NULL,
       user_id     TEXT NOT NULL,
       event_id    TEXT NOT NULL,
+      space_id    TEXT NOT NULL,
+      input_hash  TEXT NOT NULL,
+      model_id    TEXT NOT NULL,
+      parameters_hash TEXT NOT NULL,
       config_hash TEXT NOT NULL,
       chunk_index INTEGER NOT NULL,
-      input_hash  TEXT NOT NULL,
+      chunk_hash  TEXT NOT NULL,
       result_json TEXT NOT NULL,
       created_at  TEXT NOT NULL,
+      expires_at  TEXT NOT NULL,
       PRIMARY KEY (tenant_id, user_id, event_id, config_hash, chunk_index)
     );
     CREATE INDEX IF NOT EXISTS idx_extract_chunk_event
@@ -400,6 +405,34 @@ export function applyMigrations(db: Database.Database): void {
       lease_until TEXT NOT NULL,
       PRIMARY KEY (tenant_id, user_id, event_id)
     );
+  `);
+
+  // Alpha 33 checkpoint rows are disposable. Existing alpha 32 rows lack the
+  // isolation and expiry columns, so migrate the table shape and expire those
+  // legacy rows instead of risking reuse under an incomplete namespace.
+  const extractionCheckpointColumns = new Set(
+    (db.prepare("PRAGMA table_info(nemos_extraction_chunk_checkpoints)").all() as Array<{ name: string }>)
+      .map((row) => row.name),
+  );
+  const checkpointColumns: Array<[string, string]> = [
+    ["space_id", "TEXT NOT NULL DEFAULT ''"],
+    ["model_id", "TEXT NOT NULL DEFAULT ''"],
+    ["parameters_hash", "TEXT NOT NULL DEFAULT ''"],
+    ["chunk_hash", "TEXT NOT NULL DEFAULT ''"],
+    ["expires_at", "TEXT NOT NULL DEFAULT '1970-01-01T00:00:00.000Z'"],
+  ];
+  for (const [name, definition] of checkpointColumns) {
+    if (!extractionCheckpointColumns.has(name)) {
+      db.exec(`ALTER TABLE nemos_extraction_chunk_checkpoints ADD COLUMN ${name} ${definition}`);
+    }
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_extract_chunk_expiry
+      ON nemos_extraction_chunk_checkpoints(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_extract_chunk_namespace
+      ON nemos_extraction_chunk_checkpoints(
+        tenant_id, user_id, event_id, space_id, input_hash, model_id, parameters_hash
+      );
   `);
 
   // v0.3：后台 ingest 队列

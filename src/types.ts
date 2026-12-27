@@ -1438,6 +1438,61 @@ export interface EventIdentityAssessment {
   created_at: string;
 }
 
+export type StatementRelation =
+  | "supports"
+  | "negates"
+  | "corrects"
+  | "withdraws"
+  | "updates"
+  | "unknown";
+
+export type EventRelation =
+  | "causes"
+  | "caused_by"
+  | "precedes"
+  | "follows"
+  | "cancels"
+  | "cancelled_by"
+  | "replaces"
+  | "replaced_by"
+  | "unknown";
+
+export interface EventRelationEvidence {
+  side: "left" | "right" | "pair";
+  source_id: string;
+  start: number;
+  end: number;
+  excerpt: string;
+  code: string;
+}
+
+export interface EventRelationDerivation {
+  statementRelation: StatementRelation;
+  eventRelation: EventRelation;
+  evidence: EventRelationEvidence[];
+  reasons: string[];
+}
+
+/** Isolated alpha.33 audit record. It is not a recall edge or a merge instruction. */
+export interface EventRelationAudit {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  space_id: string;
+  visibility_key: string;
+  left_event_id: string;
+  right_event_id: string;
+  left_observation_id: string;
+  right_observation_id: string;
+  statement_relation: StatementRelation;
+  event_relation: EventRelation;
+  evidence: EventRelationEvidence[];
+  reasons: string[];
+  resolver_version: string;
+  created_at: string;
+  invalidated_at: string | null;
+}
+
 export interface RealWorldEventRevision {
   event_id: string;
   tenant_id: string;
@@ -1507,6 +1562,7 @@ export interface RealWorldEventShadowDiagnostic {
   operations: RealWorldEventOperation[];
   projection_version: string;
   semantic_extractions: SemanticEventExtractionDiagnostic[];
+  relations: EventRelationAudit[];
 }
 
 export const LIFECYCLE_ALGORITHM_VERSION = "0.7.1-alpha.1";

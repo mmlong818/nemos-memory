@@ -24,6 +24,7 @@ import {
   type EventMetadata,
   type EventObservation,
   type EventIdentityAssessment,
+  type EventRelationAudit,
   type EmbeddingIntegrityRecord,
   type IngestStatus,
   type Layer,
@@ -48,6 +49,7 @@ import {
 import type {
   DecayCandidate,
   ExtractionChunkCheckpoint,
+  ExtractionChunkCheckpointKey,
   IdentityMemoryStateChange,
   IdentityMemoryStateChangeInput,
   IngestQueueRow,
@@ -109,6 +111,9 @@ export class SqliteStorage implements Storage {
       parseMemoryTimestamp(value));
     this.vecEnabled = tryLoadSqliteVec(this.db);
     applyMigrations(this.db);
+    if (this.deleteExpiredExtractionChunkCheckpoints(new Date().toISOString()) > 0) {
+      this.flushExtractionChunkDeletes();
+    }
   }
 
   transaction<T>(fn: () => T): T {
@@ -411,6 +416,63 @@ export class SqliteStorage implements Storage {
       && eventIds.has(assessment.right_event_id));
   }
 
+  insertRealWorldEventRelation(relation: EventRelationAudit): EventRelationAudit {
+    const sourceRows = this.db.prepare(`
+      SELECT id, space_id, visibility_key FROM real_world_observations
+      WHERE tenant_id=? AND user_id=? AND id IN (?, ?)
+    `).all(
+      relation.tenant_id, relation.user_id,
+      relation.left_observation_id, relation.right_observation_id,
+    ) as Array<{ id: string; space_id: string; visibility_key: string }>;
+    if (
+      sourceRows.length !== 2
+      || sourceRows.some((row) => row.space_id !== relation.space_id
+        || row.visibility_key !== relation.visibility_key)
+    ) throw new Error("[nemos real-world-events] relation source partition mismatch");
+    const existing = this.db.prepare(`
+      SELECT relation_json FROM real_world_event_relations
+      WHERE tenant_id=? AND user_id=? AND id=?
+    `).get(relation.tenant_id, relation.user_id, relation.id) as { relation_json: string } | undefined;
+    if (existing) {
+      const value = JSON.parse(existing.relation_json) as EventRelationAudit;
+      if (canonicalJson(value) !== canonicalJson(relation)) {
+        throw new Error("[nemos real-world-events] relation id payload conflict");
+      }
+      return value;
+    }
+    this.db.prepare(`
+      INSERT INTO real_world_event_relations (id, tenant_id, user_id, relation_json, active)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(
+      relation.id, relation.tenant_id, relation.user_id,
+      canonicalJson(relation), relation.invalidated_at === null ? 1 : 0,
+    );
+    return relation;
+  }
+
+  listRealWorldEventRelations(
+    access: RealWorldObservationAccess,
+    opts: RealWorldEventReadOptions & { includeInvalidated?: boolean } = {},
+  ): EventRelationAudit[] {
+    const rows = this.db.prepare(`
+      SELECT relation_json FROM real_world_event_relations
+      WHERE tenant_id=? AND user_id=? ${opts.includeInvalidated === true ? "" : "AND active=1"}
+      ORDER BY id DESC LIMIT ?
+    `).all(
+      access.tenantId, access.userId, 500,
+    ) as Array<{ relation_json: string }>;
+    return rows.map((row) => JSON.parse(row.relation_json) as EventRelationAudit)
+      .filter((relation) => relation.space_id === access.spaceId
+        && relation.visibility_key === access.visibilityKey)
+      .filter((relation) => {
+        const left = this.getRealWorldObservation(access, relation.left_observation_id);
+        const right = this.getRealWorldObservation(access, relation.right_observation_id);
+        return left !== null && right !== null;
+      })
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+      .slice(0, realWorldReadLimit(opts.limit));
+  }
+
   applyRealWorldEventMutation(
     access: RealWorldObservationAccess,
     mutation: RealWorldEventMutation,
@@ -544,6 +606,22 @@ export class SqliteStorage implements Storage {
           UPDATE real_world_observations SET retracted_at=?
           WHERE tenant_id=? AND user_id=? AND id=? AND retracted_at IS NULL
         `).run(retractedAt, tenantId, userId, observation.id);
+        const relationRows = this.db.prepare(`
+          SELECT id, relation_json FROM real_world_event_relations
+          WHERE tenant_id=? AND user_id=? AND active=1
+        `).all(tenantId, userId) as Array<{ id: string; relation_json: string }>;
+        for (const row of relationRows) {
+          const relation = JSON.parse(row.relation_json) as EventRelationAudit;
+          if (
+            relation.left_observation_id !== observation.id
+            && relation.right_observation_id !== observation.id
+          ) continue;
+          const invalidated = { ...relation, invalidated_at: retractedAt };
+          this.db.prepare(`
+            UPDATE real_world_event_relations SET relation_json=?, active=0
+            WHERE tenant_id=? AND user_id=? AND id=? AND active=1
+          `).run(canonicalJson(invalidated), tenantId, userId, row.id);
+        }
         this.insertRealWorldOperation({
           id: `rwo-op:retract:${observation.id}`,
           tenant_id: tenantId,
@@ -1092,34 +1170,47 @@ export class SqliteStorage implements Storage {
       .run(tenantId, userId, modelId, contentHash);
   }
 
-  getExtractionChunkCheckpoint(
-    tenantId: string,
-    userId: string,
-    eventId: string,
-    configHash: string,
-    chunkIndex: number,
-    inputHash: string,
-  ): Memory[] | null {
+  getExtractionChunkCheckpoint(key: ExtractionChunkCheckpointKey): Memory[] | null {
+    const now = new Date().toISOString();
+    this.deleteExpiredExtractionChunkCheckpoints(now);
     const row = this.db.prepare(`SELECT result_json FROM nemos_extraction_chunk_checkpoints
-      WHERE tenant_id=? AND user_id=? AND event_id=? AND config_hash=?
-        AND chunk_index=? AND input_hash=?`)
-      .get(tenantId, userId, eventId, configHash, chunkIndex, inputHash) as
+      WHERE tenant_id=? AND user_id=? AND event_id=? AND space_id=?
+        AND input_hash=? AND model_id=? AND parameters_hash=?
+        AND chunk_index=? AND chunk_hash=? AND expires_at>?`)
+      .get(
+        key.tenantId,
+        key.userId,
+        key.eventId,
+        key.spaceId,
+        key.inputHash,
+        key.modelId,
+        key.parametersHash,
+        key.chunkIndex,
+        key.chunkHash,
+        now,
+      ) as
       { result_json: string } | undefined;
     return row ? JSON.parse(row.result_json) as Memory[] : null;
   }
 
   putExtractionChunkCheckpoint(checkpoint: ExtractionChunkCheckpoint): void {
     this.db.prepare(`INSERT OR REPLACE INTO nemos_extraction_chunk_checkpoints
-      (tenant_id,user_id,event_id,config_hash,chunk_index,input_hash,result_json,created_at)
-      VALUES (?,?,?,?,?,?,?,?)`).run(
+      (tenant_id,user_id,event_id,space_id,input_hash,model_id,parameters_hash,
+       config_hash,chunk_index,chunk_hash,result_json,created_at,expires_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       checkpoint.tenantId,
       checkpoint.userId,
       checkpoint.eventId,
-      checkpoint.configHash,
-      checkpoint.chunkIndex,
+      checkpoint.spaceId,
       checkpoint.inputHash,
+      checkpoint.modelId,
+      checkpoint.parametersHash,
+      checkpoint.parametersHash,
+      checkpoint.chunkIndex,
+      checkpoint.chunkHash,
       JSON.stringify(checkpoint.result),
-      new Date().toISOString(),
+      checkpoint.createdAt,
+      checkpoint.expiresAt,
     );
   }
 
@@ -1128,6 +1219,13 @@ export class SqliteStorage implements Storage {
       WHERE tenant_id=? AND user_id=? AND event_id=?`).run(tenantId, userId, eventId);
     if (result.changes > 0) this.extractionDeleteFlushPending = true;
     return this.extractionDeleteFlushPending;
+  }
+
+  deleteExpiredExtractionChunkCheckpoints(now: string): number {
+    const result = this.db.prepare(`DELETE FROM nemos_extraction_chunk_checkpoints
+      WHERE expires_at<=?`).run(now);
+    if (result.changes > 0) this.extractionDeleteFlushPending = true;
+    return result.changes;
   }
 
   flushExtractionChunkDeletes(): void {

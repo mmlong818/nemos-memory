@@ -372,6 +372,10 @@ export class RealWorldEventShadowAudit {
         limit: Math.min(500, limit * 5),
       }).filter((assessment) => eventIds.has(assessment.left_event_id)
         && eventIds.has(assessment.right_event_id)),
+      relations: this.storage.listRealWorldEventRelations(access, {
+        includeInvalidated: true,
+        limit: Math.min(500, limit * 5),
+      }),
       operations: this.storage.listRealWorldEventOperations(access, {
         limit: Math.min(500, limit * 5),
       }),

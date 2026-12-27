@@ -24,6 +24,7 @@ import {
   type Prospective,
   type EventObservation,
   type EventIdentityAssessment,
+  type EventRelationAudit,
   type RealWorldEvent,
   type RealWorldEventCandidateWrite,
   type RealWorldEventMembership,
@@ -38,6 +39,7 @@ import {
 import type {
   DecayCandidate,
   ExtractionChunkCheckpoint,
+  ExtractionChunkCheckpointKey,
   IdentityMemoryStateChange,
   IdentityMemoryStateChangeInput,
   IngestQueueRow,
@@ -67,7 +69,7 @@ export class InMemoryStorage implements Storage {
   >();
   private readonly embeddingCheckpoints = new Map<string, Float32Array>();
   private readonly embeddingIntegrity = new Map<string, EmbeddingIntegrityRecord>();
-  private readonly extractionChunkCheckpoints = new Map<string, Memory[]>();
+  private readonly extractionChunkCheckpoints = new Map<string, ExtractionChunkCheckpoint>();
   private readonly extractionLeases = new Map<string, { owner: string; leaseUntil: string }>();
   private readonly eventMetadata = new Map<string, EventMetadata>();
   private readonly eventSequences = new Map<string, number>();
@@ -106,6 +108,7 @@ export class InMemoryStorage implements Storage {
   private readonly realWorldEventRevisions = new Map<string, RealWorldEventRevision>();
   private readonly realWorldEventMemberships = new Map<string, RealWorldEventMembership>();
   private readonly realWorldEventIdentityAssessments = new Map<string, EventIdentityAssessment>();
+  private readonly realWorldEventRelations = new Map<string, EventRelationAudit>();
 
   private key(t: string, u: string, layer: Layer, id: string): string {
     return `${t}|${u}|${layer}|${id}`;
@@ -384,6 +387,53 @@ export class InMemoryStorage implements Storage {
       .map((assessment) => structuredClone(assessment));
   }
 
+  insertRealWorldEventRelation(relation: EventRelationAudit): EventRelationAudit {
+    const left = this.realWorldObservations.get(
+      `${relation.tenant_id}|${relation.user_id}|${relation.left_observation_id}`,
+    );
+    const right = this.realWorldObservations.get(
+      `${relation.tenant_id}|${relation.user_id}|${relation.right_observation_id}`,
+    );
+    if (
+      !left || !right
+      || relation.space_id !== left.space_id || relation.space_id !== right.space_id
+      || relation.visibility_key !== left.visibility_key || relation.visibility_key !== right.visibility_key
+    ) throw new Error("[nemos real-world-events] relation source partition mismatch");
+    const key = `${relation.tenant_id}|${relation.user_id}|${relation.id}`;
+    const existing = this.realWorldEventRelations.get(key);
+    if (existing && canonicalJson(existing) !== canonicalJson(relation)) {
+      throw new Error("[nemos real-world-events] relation id payload conflict");
+    }
+    if (!existing) this.realWorldEventRelations.set(key, structuredClone(relation));
+    return structuredClone(existing ?? relation);
+  }
+
+  listRealWorldEventRelations(
+    access: RealWorldObservationAccess,
+    opts: RealWorldEventReadOptions & { includeInvalidated?: boolean } = {},
+  ): EventRelationAudit[] {
+    return [...this.realWorldEventRelations.values()]
+      .filter((relation) => relation.tenant_id === access.tenantId
+        && relation.user_id === access.userId
+        && relation.space_id === access.spaceId
+        && relation.visibility_key === access.visibilityKey
+        && (opts.includeInvalidated === true || relation.invalidated_at === null))
+      .filter((relation) => {
+        const left = this.realWorldObservations.get(
+          `${relation.tenant_id}|${relation.user_id}|${relation.left_observation_id}`,
+        );
+        const right = this.realWorldObservations.get(
+          `${relation.tenant_id}|${relation.user_id}|${relation.right_observation_id}`,
+        );
+        return left !== undefined && right !== undefined
+          && this.canAccessRealWorldObservation(left, access)
+          && this.canAccessRealWorldObservation(right, access);
+      })
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+      .slice(0, realWorldReadLimit(opts.limit))
+      .map((relation) => structuredClone(relation));
+  }
+
   applyRealWorldEventMutation(
     access: RealWorldObservationAccess,
     mutation: RealWorldEventMutation,
@@ -522,6 +572,15 @@ export class InMemoryStorage implements Storage {
         || observation.retracted_at !== null
       ) continue;
       observation.retracted_at = retractedAt;
+      for (const relation of this.realWorldEventRelations.values()) {
+        if (
+          relation.tenant_id === tenantId
+          && relation.user_id === userId
+          && relation.invalidated_at === null
+          && (relation.left_observation_id === observation.id
+            || relation.right_observation_id === observation.id)
+        ) relation.invalidated_at = retractedAt;
+      }
       const operation: RealWorldEventOperation = {
         id: `rwo-op:retract:${observation.id}`,
         tenant_id: tenantId,
@@ -754,30 +813,20 @@ export class InMemoryStorage implements Storage {
     this.embeddingCheckpoints.delete(JSON.stringify([tenantId, userId, modelId, contentHash]));
   }
 
-  getExtractionChunkCheckpoint(
-    tenantId: string,
-    userId: string,
-    eventId: string,
-    configHash: string,
-    chunkIndex: number,
-    inputHash: string,
-  ): Memory[] | null {
-    const value = this.extractionChunkCheckpoints.get(
-      JSON.stringify([tenantId, userId, eventId, configHash, chunkIndex, inputHash]),
-    );
-    return value ? structuredClone(value) : null;
+  getExtractionChunkCheckpoint(key: ExtractionChunkCheckpointKey): Memory[] | null {
+    const storageKey = this.extractionChunkCheckpointKey(key);
+    const value = this.extractionChunkCheckpoints.get(storageKey);
+    if (!value) return null;
+    if (value.expiresAt <= new Date().toISOString()) {
+      this.extractionChunkCheckpoints.delete(storageKey);
+      return null;
+    }
+    return structuredClone(value.result);
   }
 
   putExtractionChunkCheckpoint(checkpoint: ExtractionChunkCheckpoint): void {
-    const key = JSON.stringify([
-      checkpoint.tenantId,
-      checkpoint.userId,
-      checkpoint.eventId,
-      checkpoint.configHash,
-      checkpoint.chunkIndex,
-      checkpoint.inputHash,
-    ]);
-    this.extractionChunkCheckpoints.set(key, structuredClone(checkpoint.result));
+    const key = this.extractionChunkCheckpointKey(checkpoint);
+    this.extractionChunkCheckpoints.set(key, structuredClone(checkpoint));
   }
 
   deleteExtractionChunkCheckpoints(tenantId: string, userId: string, eventId: string): boolean {
@@ -787,6 +836,17 @@ export class InMemoryStorage implements Storage {
       if (key.startsWith(prefix)) {
         this.extractionChunkCheckpoints.delete(key);
         deleted = true;
+      }
+    }
+    return deleted;
+  }
+
+  deleteExpiredExtractionChunkCheckpoints(now: string): number {
+    let deleted = 0;
+    for (const [key, checkpoint] of this.extractionChunkCheckpoints) {
+      if (checkpoint.expiresAt <= now) {
+        this.extractionChunkCheckpoints.delete(key);
+        deleted += 1;
       }
     }
     return deleted;
@@ -1818,6 +1878,8 @@ export class InMemoryStorage implements Storage {
   close(): void {
     this.data.clear();
     this.embeddings.clear();
+    this.extractionChunkCheckpoints.clear();
+    this.extractionLeases.clear();
     this.queue.clear();
     this.memoryStateHistory.length = 0;
     this.identityMemoryStateChanges.clear();
@@ -1832,5 +1894,20 @@ export class InMemoryStorage implements Storage {
     this.realWorldEventRevisions.clear();
     this.realWorldEventMemberships.clear();
     this.realWorldEventIdentityAssessments.clear();
+    this.realWorldEventRelations.clear();
+  }
+
+  private extractionChunkCheckpointKey(key: ExtractionChunkCheckpointKey): string {
+    return JSON.stringify([
+      key.tenantId,
+      key.userId,
+      key.eventId,
+      key.spaceId,
+      key.inputHash,
+      key.modelId,
+      key.parametersHash,
+      key.chunkIndex,
+      key.chunkHash,
+    ]);
   }
 }

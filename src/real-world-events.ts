@@ -32,6 +32,10 @@ import {
   adjudicateSemanticIdentityPairWithDiagnostics,
   type SemanticIdentityAdjudicationMode,
 } from "./real-world-event-alpha32.js";
+import {
+  buildEventRelationAudit,
+  deriveEventRelations,
+} from "./real-world-event-alpha33.js";
 import { nowIso } from "./utils/id.js";
 import { visibilityKey } from "./visibility.js";
 
@@ -235,12 +239,13 @@ export class RealWorldEventShadowObserver {
         created_at: memory.created_at,
         payload_json: canonicalJson({ candidate_index: index, occurrence_state: candidate.occurrenceState }),
       };
-      if (candidate.occurrenceState === "negated") {
-        this.storage.insertRealWorldObservation(observation, operation);
-        continue;
-      }
       const event = buildCandidateEvent(observation, candidate, eventSeq, this.resolverVersion);
       const existingEvents = this.storage.listRealWorldEvents(access);
+      if (candidate.occurrenceState === "negated") {
+        this.storage.insertRealWorldObservation(observation, operation);
+        this.observeRelations(access, memory, observation, event, existingEvents);
+        continue;
+      }
       let assessments = buildIdentityAssessments(
         existingEvents, event, this.resolverVersion,
       );
@@ -277,6 +282,29 @@ export class RealWorldEventShadowObserver {
         assessments,
         expected_event_revision: null,
       });
+      this.observeRelations(access, memory, observation, event, existingEvents);
+    }
+  }
+
+  private observeRelations(
+    access: ReturnType<typeof trustedAccessForMemory>,
+    memory: Memory,
+    observation: EventObservation,
+    candidate: RealWorldEvent,
+    existingEvents: RealWorldEvent[],
+  ): void {
+    const candidateSide: SemanticIdentityPairSide = {
+      event: candidate,
+      observation,
+      source: { content: memory.content, sensitive: memory.sensitive },
+    };
+    for (const existing of existingEvents) {
+      const existingSide = this.identitySideForEvent(access, existing);
+      if (!existingSide) continue;
+      const pair = { left: candidateSide, right: existingSide };
+      const derivation = deriveEventRelations(pair);
+      const audit = buildEventRelationAudit(pair, derivation, observation.created_at);
+      if (audit) this.storage.insertRealWorldEventRelation(audit);
     }
   }
 

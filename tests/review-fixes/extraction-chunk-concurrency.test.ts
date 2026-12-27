@@ -132,7 +132,7 @@ test("a failed chunk stops new scheduling, waits in-flight work, and retry only 
     ["fact-0", "fact-1", "fact-2", "fact-3", "fact-4", "fact-5"]);
 });
 
-test("chunk checkpoints are isolated by tenant, user, event, model, prompt, and input configuration", async () => {
+test("chunk checkpoints are isolated by tenant, user, event, space, model, prompt, and input configuration", async () => {
   const storage = new InMemoryStorage();
   const content = contentWithBlocks(2);
   let fail = true;
@@ -160,10 +160,12 @@ test("chunk checkpoints are isolated by tenant, user, event, model, prompt, and 
     profile: ScenarioProfile;
     checkpoint: typeof baseCheckpoint;
     content: string;
+    scope?: string;
   }> = [
     { label: "tenant", llm: seedLlm, profile: PROFILE, checkpoint: { ...baseCheckpoint, tenantId: "tenant-b" }, content },
     { label: "user", llm: seedLlm, profile: PROFILE, checkpoint: { ...baseCheckpoint, userId: "user-b" }, content },
     { label: "event", llm: seedLlm, profile: PROFILE, checkpoint: { ...baseCheckpoint, eventId: "event-b" }, content },
+    { label: "space", llm: seedLlm, profile: PROFILE, checkpoint: baseCheckpoint, content, scope: "scope-b" },
     { label: "model", llm: { ...seedLlm, modelId: "custom:isolation-v2" }, profile: PROFILE, checkpoint: baseCheckpoint, content },
     {
       label: "prompt",
@@ -184,7 +186,7 @@ test("chunk checkpoints are isolated by tenant, user, event, model, prompt, and 
         return responseFor(index);
       },
     };
-    await analyze(variant.content, "scope", llm, undefined, {
+    await analyze(variant.content, variant.scope ?? "scope", llm, undefined, {
       profile: variant.profile,
       extractionConcurrency: 1,
       checkpoint: variant.checkpoint,
@@ -400,6 +402,185 @@ for (const backend of ["memory", "sqlite"] as const) {
     }
   });
 }
+
+test("SQLite parallel interruption persists each successful chunk, reopens cleanly, and publishes no partial recall", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "nemos-parallel-checkpoint-"));
+  const path = join(dir, "parallel.db");
+  const content = contentWithBlocks(6);
+  const firstCalls: number[] = [];
+  let first: Nemos | undefined = new Nemos({
+    storage: { type: "sqlite", path },
+    llm: {
+      provider: "custom",
+      name: "parallel-reopen-v1",
+      chat: async (_system, user) => {
+        const index = blockIndex(user);
+        firstCalls.push(index);
+        if (index === 1) {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          throw new Error("parallel interruption");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return responseFor(index);
+      },
+    },
+    features: { doubleCheck: false, autoLinking: false, extractionConcurrency: 3 },
+    worker: { manualWorker: true },
+  });
+  try {
+    const user = first.forUser("parallel-user");
+    await assert.rejects(
+      () => user.ingest(content, { scope: "space-a", scenario: PROFILE }),
+      /parallel interruption/,
+    );
+    assert.deepEqual(firstCalls.sort((a, b) => a - b), [0, 1, 2]);
+    assert.deepEqual(await user.search("fact"), []);
+    assert.equal(
+      first.raw().storage.listAll("default", "parallel-user")
+        .filter((memory) => memory.layer !== "archival").length,
+      0,
+    );
+    const event = first.raw().storage.list("default", "parallel-user", "archival", { limit: 1 })[0]!;
+    await first.close();
+    first = undefined;
+
+    const interrupted = new Database(path, { readonly: true, fileMustExist: true });
+    const checkpointCounts = interrupted.prepare(`SELECT
+      COUNT(*) AS rows,
+      COUNT(DISTINCT space_id) AS spaces,
+      COUNT(DISTINCT input_hash) AS inputs,
+      COUNT(DISTINCT model_id) AS models,
+      COUNT(DISTINCT parameters_hash) AS parameter_sets,
+      SUM(CASE WHEN expires_at > created_at THEN 1 ELSE 0 END) AS expiring_rows
+      FROM nemos_extraction_chunk_checkpoints`).get() as Record<string, number>;
+    interrupted.close();
+    assert.deepEqual(checkpointCounts, {
+      rows: 2,
+      spaces: 1,
+      inputs: 1,
+      models: 1,
+      parameter_sets: 1,
+      expiring_rows: 2,
+    });
+
+    const retryCalls: number[] = [];
+    const reopened = new Nemos({
+      storage: { type: "sqlite", path },
+      llm: chunkLlm("parallel-reopen-v1", retryCalls, () => false, 99),
+      features: { doubleCheck: false, autoLinking: false, extractionConcurrency: 3 },
+      worker: { manualWorker: true },
+    });
+    try {
+      const reopenedUser = reopened.forUser("parallel-user");
+      const result = await reopenedUser.ingest(content, {
+        scope: "space-a",
+        scenario: PROFILE,
+        retryEventId: event.id,
+      });
+      assert.deepEqual(retryCalls.sort((a, b) => a - b), [1, 3, 4, 5]);
+      assert.equal(result.derived.length, 6);
+    } finally {
+      await reopened.close();
+    }
+
+    const completed = new Database(path, { readonly: true, fileMustExist: true });
+    try {
+      const checkpointRows = completed.prepare(
+        "SELECT COUNT(*) AS count FROM nemos_extraction_chunk_checkpoints",
+      ).get() as { count: number };
+      const derivedRows = completed.prepare(
+        "SELECT (SELECT COUNT(*) FROM semantic) + (SELECT COUNT(*) FROM episodic) + "
+          + "(SELECT COUNT(*) FROM personal_semantic) + (SELECT COUNT(*) FROM procedural) AS count",
+      ).get() as { count: number };
+      assert.equal(checkpointRows.count, 0);
+      assert.equal(derivedRows.count, 6);
+    } finally {
+      completed.close();
+    }
+  } finally {
+    await first?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("expired SQLite chunk checkpoints are removed on reopen and in-memory close destroys checkpoint state", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "nemos-expired-checkpoint-"));
+  const path = join(dir, "expired.db");
+  const content = contentWithBlocks(3);
+  let fail = true;
+  let sqlite: Nemos | undefined = new Nemos({
+    storage: { type: "sqlite", path },
+    llm: chunkLlm("expiry-v1", [], () => fail, 1),
+    features: { doubleCheck: false, autoLinking: false, extractionConcurrency: 1 },
+    worker: { manualWorker: true },
+  });
+  try {
+    await assert.rejects(
+      () => sqlite!.forUser("expiry-user").ingest(content, { scope: "space-a", scenario: PROFILE }),
+      /injected chunk failure/,
+    );
+    const event = sqlite.raw().storage.list("default", "expiry-user", "archival", { limit: 1 })[0]!;
+    await sqlite.close();
+    sqlite = undefined;
+
+    const writer = new Database(path);
+    writer.prepare("UPDATE nemos_extraction_chunk_checkpoints SET expires_at=?")
+      .run("2000-01-01T00:00:00.000Z");
+    writer.close();
+
+    const retryCalls: number[] = [];
+    const reopened = new Nemos({
+      storage: { type: "sqlite", path },
+      llm: chunkLlm("expiry-v1", retryCalls, () => false, 99),
+      features: { doubleCheck: false, autoLinking: false, extractionConcurrency: 1 },
+      worker: { manualWorker: true },
+    });
+    try {
+      const count = new Database(path, { readonly: true, fileMustExist: true });
+      try {
+        assert.equal((count.prepare(
+          "SELECT COUNT(*) AS count FROM nemos_extraction_chunk_checkpoints",
+        ).get() as { count: number }).count, 0);
+      } finally {
+        count.close();
+      }
+      fail = false;
+      await reopened.forUser("expiry-user").ingest(content, {
+        scope: "space-a",
+        scenario: PROFILE,
+        retryEventId: event.id,
+      });
+      assert.deepEqual(retryCalls, [0, 1, 2]);
+    } finally {
+      await reopened.close();
+    }
+
+    const memory = new InMemoryStorage();
+    const key = {
+      tenantId: "tenant",
+      userId: "user",
+      eventId: "event",
+      spaceId: "space",
+      inputHash: "input",
+      modelId: "model:v1",
+      parametersHash: "parameters",
+      chunkIndex: 0,
+      chunkHash: "chunk",
+    };
+    memory.putExtractionChunkCheckpoint({
+      ...key,
+      result: [],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      expiresAt: "2099-01-01T00:00:00.000Z",
+    });
+    assert.deepEqual(memory.getExtractionChunkCheckpoint(key), []);
+    memory.close();
+    assert.equal(memory.getExtractionChunkCheckpoint(key), null);
+  } finally {
+    await sqlite?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 for (const backend of ["memory", "sqlite"] as const) {
   test(`${backend}: synchronous retryEventId resumes the same failed event without a second archival`, async () => {

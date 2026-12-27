@@ -51,6 +51,11 @@ export {
   type SemanticIdentityGateClass,
   type SemanticIdentityGateDiagnostic,
 } from "./real-world-event-alpha32.js";
+export {
+  REAL_WORLD_EVENT_ALPHA33_VERSION,
+  buildEventRelationAudit,
+  deriveEventRelations,
+} from "./real-world-event-alpha33.js";
 
 // v0.8：五层可见性辅助函数
 export {

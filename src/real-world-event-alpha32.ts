@@ -4,10 +4,12 @@ import {
   type SemanticIdentityPairInput,
   type SemanticIdentityPairResult,
 } from "./real-world-event-alpha31.js";
+import { recoverEventContext, type RecoveredEventContext } from "./real-world-event-context.js";
 import { groundEventObservation } from "./real-world-event-grounding.js";
 import type { EventIdentityDecision, LLMProvider, RealWorldEvent } from "./types.js";
 
 export const REAL_WORLD_EVENT_ALPHA32_VERSION = "0.7.5-alpha.32";
+export const REAL_WORLD_EVENT_ALPHA33_VERSION = "0.7.5-alpha.33";
 
 const MAX_EVIDENCE_CHARS = 4_000;
 
@@ -32,6 +34,7 @@ export interface SemanticIdentityGateDiagnostic {
     leftPredicateKey: string | null;
     rightPredicateKey: string | null;
   };
+  context: RecoveredEventContext;
 }
 
 export interface SemanticIdentityAdjudicationOptions {
@@ -103,17 +106,19 @@ function grounding(left: GateSide | null, right: GateSide | null): SemanticIdent
 export function diagnoseSemanticIdentityPair(
   input: SemanticIdentityPairInput,
 ): SemanticIdentityGateDiagnostic {
+  const context = recoverEventContext(input);
   const deterministic = assessEventIdentity(input.left.event, input.right.event);
   const left = gateSide(input.left);
   const right = gateSide(input.right);
   const grounded = grounding(left, right);
-  if (deterministic.decision === "distinct") {
+  if (context.hardConflicts.length > 0) {
     return {
       classification: "hard_conflict",
       modelEligible: false,
-      codes: deterministic.reasons.map((reason) => `hard_${reason}`),
+      codes: context.hardConflicts.map((reason) => `hard_${reason}`),
       deterministicDecision: "distinct",
       grounding: grounded,
+      context,
     };
   }
   if (!left || !right) {
@@ -123,23 +128,37 @@ export function diagnoseSemanticIdentityPair(
       codes: ["insufficient_untrusted_evidence"],
       deterministicDecision: deterministic.decision,
       grounding: grounded,
+      context,
     };
   }
   if (deterministic.decision === "same") {
+    if (context.shared.evidenceCount < 2 || !context.shared.hasDiscriminatingEvidence) {
+      return {
+        classification: "information_insufficient",
+        modelEligible: false,
+        codes: ["insufficient_multiple_identity_evidence"],
+        deterministicDecision: "possible",
+        grounding: grounded,
+        context,
+      };
+    }
     return {
       classification: "compatible",
       modelEligible: false,
-      codes: ["compatible_deterministic_same"],
+      codes: ["compatible_deterministic_same", "multiple_grounded_identity_signals"],
       deterministicDecision: "same",
       grounding: grounded,
+      context,
     };
   }
 
   const codes: string[] = [];
-  const exactTime = exactTimeMatch(input.left.event, input.right.event);
-  const subjectsKnown = left.subjectKey !== null && right.subjectKey !== null;
-  const subjectMatch = subjectsKnown && left.subjectKey === right.subjectKey;
-  const predicateMatch = left.predicateKey === right.predicateKey;
+  const exactTime = context.shared.time && exactTimeMatch(input.left.event, input.right.event);
+  const leftSubjectKey = context.left.subjectKey ?? left.subjectKey;
+  const rightSubjectKey = context.right.subjectKey ?? right.subjectKey;
+  const subjectsKnown = leftSubjectKey !== null && rightSubjectKey !== null;
+  const subjectMatch = subjectsKnown && leftSubjectKey === rightSubjectKey;
+  const predicateMatch = context.left.predicateKey === context.right.predicateKey;
   if (!subjectsKnown) codes.push("insufficient_subject");
   else if (!subjectMatch) codes.push("soft_subject_difference");
   else codes.push("subject_match");
@@ -153,18 +172,21 @@ export function diagnoseSemanticIdentityPair(
       codes.push(`soft_${reason}`);
     } else if (reason === "identity_anchor_missing") {
       codes.push("insufficient_identity_anchor");
+    } else if (reason === "negated_observation") {
+      codes.push("soft_negated_observation");
     }
   }
   const hasSoftDifference = codes.some((code) => code.startsWith("soft_"));
-  const modelEligible = (predicateMatch || exactTime)
-    && (exactTime || subjectsKnown)
-    && !(subjectsKnown && !subjectMatch && !exactTime);
+  const modelEligible = context.shared.evidenceCount >= 2
+    && context.shared.hasDiscriminatingEvidence
+    && !(subjectsKnown && !subjectMatch);
   return {
     classification: hasSoftDifference ? "soft_difference" : "information_insufficient",
     modelEligible,
     codes: [...new Set(codes)],
     deterministicDecision: "possible",
     grounding: grounded,
+    context,
   };
 }
 

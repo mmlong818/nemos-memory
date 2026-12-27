@@ -11,7 +11,8 @@ import type { AnalyzeOptions } from "./options.js";
 import { applyExclude, buildArchival } from "./build-memory.js";
 import { analyzeOnce } from "./single-pass.js";
 
-const EXTRACTION_CHUNK_ALGORITHM_VERSION = "1";
+const EXTRACTION_CHUNK_ALGORITHM_VERSION = "2";
+const EXTRACTION_CHECKPOINT_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_EXTRACTION_CONCURRENCY = 3;
 const MAX_EXTRACTION_CONCURRENCY = 32;
 
@@ -35,25 +36,29 @@ export async function analyzeChunked(
   );
 
   // 每段独立分析。仅 chunk 间并发；单块内部仍完全沿用 analyzeOnce。
-  const chunkInputHashes = chunks.map(hashText);
-  const configHash = extractionConfigHash(
+  const chunkHashes = chunks.map(hashText);
+  const inputHash = hashText(fullContent);
+  const modelId = llm.modelId ?? llm.name;
+  const parametersHash = extractionParametersHash(
     chunks,
     scope,
-    llm,
     originAgent,
     options,
   );
   const perChunkResults = new Array<Memory[] | undefined>(chunks.length);
   const missingIndexes: number[] = [];
   for (let index = 0; index < chunks.length; index += 1) {
-    const cached = options.checkpoint?.storage.getExtractionChunkCheckpoint(
-      options.checkpoint.tenantId,
-      options.checkpoint.userId,
-      options.checkpoint.eventId,
-      configHash,
-      index,
-      chunkInputHashes[index]!,
-    );
+    const cached = options.checkpoint?.storage.getExtractionChunkCheckpoint({
+      tenantId: options.checkpoint.tenantId,
+      userId: options.checkpoint.userId,
+      eventId: options.checkpoint.eventId,
+      spaceId: scope,
+      inputHash,
+      modelId,
+      parametersHash,
+      chunkIndex: index,
+      chunkHash: chunkHashes[index]!,
+    });
     if (cached) {
       perChunkResults[index] = cached.map((memory) => ({ ...memory, archival_ref: archival.id }));
     } else {
@@ -71,15 +76,21 @@ export async function analyzeChunked(
     });
     options.checkpoint?.assertLease?.();
     if (options.checkpoint) {
+      const createdAt = new Date().toISOString();
       options.checkpoint.storage.transaction(() => {
         options.checkpoint!.storage.putExtractionChunkCheckpoint({
           tenantId: options.checkpoint!.tenantId,
           userId: options.checkpoint!.userId,
           eventId: options.checkpoint!.eventId,
-          configHash,
+          spaceId: scope,
+          inputHash,
+          modelId,
+          parametersHash,
           chunkIndex: index,
-          inputHash: chunkInputHashes[index]!,
+          chunkHash: chunkHashes[index]!,
           result: sub.derived,
+          createdAt,
+          expiresAt: new Date(Date.parse(createdAt) + EXTRACTION_CHECKPOINT_TTL_MS).toISOString(),
         });
       });
     }
@@ -141,10 +152,9 @@ function normalizeConcurrency(value: number | undefined): number {
   return value;
 }
 
-function extractionConfigHash(
+function extractionParametersHash(
   chunks: string[],
   scope: string,
-  llm: LLMProvider,
   originAgent: string | undefined,
   options: AnalyzeOptions,
 ): string {
@@ -153,13 +163,12 @@ function extractionConfigHash(
     : SYSTEM_PROMPT;
   return hashText(stableJson({
     algorithm: EXTRACTION_CHUNK_ALGORITHM_VERSION,
-    model: llm.modelId ?? llm.name,
     promptHash: hashText(systemPrompt),
     scope,
     originAgent: originAgent ?? null,
     contentDate: options.contentDate ?? null,
     profile: options.profile ?? null,
-    chunkInputHashes: chunks.map(hashText),
+    chunkLayout: chunks.map(hashText),
   }));
 }
 

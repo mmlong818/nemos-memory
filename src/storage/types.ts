@@ -27,6 +27,7 @@ import type {
   ProspectivePrediction,
   EventObservation,
   EventIdentityAssessment,
+  EventRelationAudit,
   RealWorldEvent,
   RealWorldEventCandidateWrite,
   RealWorldEventMembership,
@@ -103,11 +104,21 @@ export interface ExtractionChunkCheckpoint {
   tenantId: string;
   userId: string;
   eventId: string;
-  configHash: string;
-  chunkIndex: number;
+  spaceId: string;
   inputHash: string;
+  modelId: string;
+  parametersHash: string;
+  chunkIndex: number;
+  chunkHash: string;
   result: Memory[];
+  createdAt: string;
+  expiresAt: string;
 }
+
+export type ExtractionChunkCheckpointKey = Omit<
+  ExtractionChunkCheckpoint,
+  "result" | "createdAt" | "expiresAt"
+>;
 
 export interface SearchFilter {
   /** v0.2：是否包含 sensitive 记录；默认 false。 */
@@ -218,6 +229,11 @@ export interface Storage {
     access: RealWorldObservationAccess,
     opts?: RealWorldEventReadOptions,
   ): EventIdentityAssessment[];
+  insertRealWorldEventRelation(relation: EventRelationAudit): EventRelationAudit;
+  listRealWorldEventRelations(
+    access: RealWorldObservationAccess,
+    opts?: RealWorldEventReadOptions & { includeInvalidated?: boolean },
+  ): EventRelationAudit[];
   applyRealWorldEventMutation(
     access: RealWorldObservationAccess,
     mutation: RealWorldEventMutation,
@@ -298,16 +314,10 @@ export interface Storage {
     modelId: string,
     contentHash: string,
   ): void;
-  getExtractionChunkCheckpoint(
-    tenantId: string,
-    userId: string,
-    eventId: string,
-    configHash: string,
-    chunkIndex: number,
-    inputHash: string,
-  ): Memory[] | null;
+  getExtractionChunkCheckpoint(key: ExtractionChunkCheckpointKey): Memory[] | null;
   putExtractionChunkCheckpoint(checkpoint: ExtractionChunkCheckpoint): void;
   deleteExtractionChunkCheckpoints(tenantId: string, userId: string, eventId: string): boolean;
+  deleteExpiredExtractionChunkCheckpoints(now: string): number;
   /** SQLite 在敏感块缓存删除后截断 WAL；内存实现为 no-op。 */
   flushExtractionChunkDeletes(): void;
   tryAcquireExtractionLease(
