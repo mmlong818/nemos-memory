@@ -41,7 +41,7 @@ export class ClaimService {
     archival.visibility = target.visibility;
     archival.sensitive = target.sensitive;
     archival.source.origin = "user-correction";
-    lifecycle.appendEvent(tenantId, userId, archival);
+    await lifecycle.appendEvent(tenantId, userId, archival);
     await this.options.embed(archival);
 
     const now = nowIso();
@@ -81,7 +81,7 @@ export class ClaimService {
     event.visibility = target.visibility;
     event.sensitive = target.sensitive;
     event.source.origin = "user-invalidation";
-    lifecycle.appendEvent(tenantId, userId, event);
+    await lifecycle.appendEvent(tenantId, userId, event);
     lifecycle.markSkipped(event.id);
     const at = nowIso();
     const operation: MemoryOperation = {

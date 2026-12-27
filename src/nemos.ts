@@ -106,7 +106,7 @@ export class Nemos {
         }
       });
 
-    this.realWorldEvents = new RealWorldEventShadowObserver(this.storage, this.config, this.log);
+    this.realWorldEvents = new RealWorldEventShadowObserver(this.storage, this.config, this.llm, this.log);
     this.lifecycle = new LifecycleOrchestrator(
       this.storage,
       this.llm,

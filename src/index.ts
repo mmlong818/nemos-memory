@@ -27,6 +27,12 @@ export {
   type ShadowRevertOptions,
   type ShadowDiagnosticOptions,
 } from "./real-world-event-alpha29.js";
+export {
+  REAL_WORLD_EVENT_ALPHA30_VERSION,
+  extractSemanticEventCandidates,
+  type SemanticEventExtractionContext,
+  type SemanticEventExtractionOptions,
+} from "./real-world-event-alpha30.js";
 
 // v0.8：五层可见性辅助函数
 export {

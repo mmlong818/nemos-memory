@@ -3,7 +3,7 @@
 // 支持三类 provider：anthropic / openai / custom。
 // 失败重试用 exponential backoff，最多 3 次。
 
-import type { LLMConfig, LLMProvider } from "./types.js";
+import type { LLMConfig, LLMProvider, LLMRequestOptions } from "./types.js";
 
 const DEFAULT_ANTHROPIC_MODEL = "claude-fable-5-2";
 const DEFAULT_OPENAI_MODEL = "gpt-6.3-astra";
@@ -26,9 +26,10 @@ export class AnthropicProvider implements LLMProvider {
     this.modelId = `anthropic:${this.model}`;
   }
 
-  async chat(system: string, user: string): Promise<string> {
+  async chat(system: string, user: string, options?: LLMRequestOptions): Promise<string> {
     return withRetry(async () => {
       const resp = await fetch("https://api.anthropic.com/v1/messages", {
+        signal: options?.signal,
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -72,9 +73,10 @@ export class OpenAIProvider implements LLMProvider {
     this.modelId = `openai:${this.model}`;
   }
 
-  async chat(system: string, user: string): Promise<string> {
+  async chat(system: string, user: string, options?: LLMRequestOptions): Promise<string> {
     return withRetry(async () => {
       const resp = await fetch("https://api.openai.com/v1/chat/completions", {
+        signal: options?.signal,
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -114,9 +116,10 @@ export class ZhipuProvider implements LLMProvider {
     this.modelId = `zhipu:${this.model}`;
   }
 
-  async chat(system: string, user: string): Promise<string> {
+  async chat(system: string, user: string, options?: LLMRequestOptions): Promise<string> {
     return withRetry(async () => {
       const resp = await fetch(ZHIPU_ENDPOINT, {
+        signal: options?.signal,
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -146,10 +149,10 @@ export class ZhipuProvider implements LLMProvider {
 export class CustomProvider implements LLMProvider {
   readonly name: string;
   readonly modelId: string;
-  private readonly fn: (system: string, user: string) => Promise<string>;
+  private readonly fn: (system: string, user: string, options?: LLMRequestOptions) => Promise<string>;
 
   constructor(
-    fn: (system: string, user: string) => Promise<string>,
+    fn: (system: string, user: string, options?: LLMRequestOptions) => Promise<string>,
     name = "custom",
   ) {
     this.fn = fn;
@@ -157,8 +160,8 @@ export class CustomProvider implements LLMProvider {
     this.modelId = `custom:${name}`;
   }
 
-  chat(system: string, user: string): Promise<string> {
-    return this.fn(system, user);
+  chat(system: string, user: string, options?: LLMRequestOptions): Promise<string> {
+    return this.fn(system, user, options);
   }
 }
 
@@ -199,7 +202,9 @@ async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
     } catch (e: unknown) {
       lastErr = e;
       const retryable =
-        e instanceof Error && (e as { retryable?: boolean }).retryable !== false;
+        e instanceof Error
+        && e.name !== "AbortError"
+        && (e as { retryable?: boolean }).retryable !== false;
       if (!retryable || attempt === MAX_RETRIES - 1) break;
       const backoff = BASE_BACKOFF_MS * Math.pow(2, attempt);
       await new Promise((r) => setTimeout(r, backoff));

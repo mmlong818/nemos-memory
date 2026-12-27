@@ -8,13 +8,13 @@ Nemos Memory is built for AI assistants, agents, companion applications, and per
 
 It ships as an embedded TypeScript SDK backed by local SQLite. Applications can integrate it without deploying a separate vector database or memory server.
 
-> Current local source version: `0.7.5-alpha.29`; it has not been published. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Alpha.29 adds experimental shadow candidate projections, identity assessments, and reversible audit operations to the independent real-world event layer, which remains off by default. It does not expose an event reader, event query, or statistics API, and it does not change existing recall, temporal answers, or alpha.27 bounded `event_count`. The package remains `private`.
+> Current local source version: `0.7.5-alpha.30`; it has not been published. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Alpha.30 adds local semantic event-candidate extraction to the independent real-world event shadow and provides explicitly opt-in structured LLM extraction. It does not expose an event reader, event query, or statistics API, and it does not change existing recall, temporal answers, or alpha.27 bounded `event_count`. The package remains `private`.
 
 `features.extractionConcurrency` defaults to `3` for long-content chunk extraction. A custom model function must support concurrent calls; if it uses shared mutable state internally, set `extractionConcurrency` to `1` to restore serial extraction.
 
 ### Real-world event shadow (experimental)
 
-The default is equivalent to `features.realWorldEvents.mode: "off"`: the SDK writes no event observations or projections, and the existing five memory layers and reader behavior remain unchanged. In explicit `shadow` mode, the SDK records source observations after the existing write succeeds. It deterministically extracts candidates from archival text using a controlled set of English and Chinese action terms, completed/planned/cancelled/negated state markers, explicit dates, and today/yesterday equivalents, without another model request:
+The default is equivalent to `features.realWorldEvents.mode: "off"`: the SDK writes no event observations or projections, and the existing five memory layers and reader behavior remain unchanged. In explicit `shadow` mode, the SDK records source observations after the existing write succeeds. Alpha.30 uses the local extractor by default: it retains controlled English and Chinese event candidates and adds source-locatable subjects, predicates, objects, quantities, and date expressions without another model request:
 
 ```typescript
 const nemos = new Nemos({
@@ -28,7 +28,20 @@ const nemos = new Nemos({
 });
 ```
 
-Shadow data lives in `real_world_*` storage separate from the five memory layers. Alpha.29 can write a `RealWorldEvent` candidate projection, revision, observation membership, and same-partition identity assessments for each deterministic candidate. An assessment only reports `same`, `possible`, or `distinct`; it never performs an automatic merge. Records retain source-fragment offsets and structured metadata without copying memory content, and a projection is not a claim of externally verified truth. A shadow failure only logs a warning and should not fail the existing ingest/recall path. Forgotten or inactive observed sources are logically retracted and their active memberships are closed.
+LLM extraction must be enabled explicitly. When `provider` is omitted, the SDK reuses its configured LLM; an isolated provider may also be supplied:
+
+```typescript
+features: {
+  realWorldEvents: {
+    mode: "shadow",
+    semanticExtraction: { mode: "llm" },
+  },
+}
+```
+
+Model output is treated as untrusted input. Every evidence value must match one unique archival substring or its supplied offsets exactly; the subject, objects, predicate, quantity, and `time_text` must also be supported directly by that evidence. A model cannot inject a date absent from the source. Today/yesterday and their Chinese equivalents are anchored only to the memory's `event_at` or `valid_at`; `created_at` is never used as event time. Provider failure retains locally controlled candidates and records diagnostics, but enabling the LLM makes the shadow write wait for the provider, so the host remains responsible for timeout, cost, and data-transfer policy.
+
+Shadow data lives in `real_world_*` storage separate from the five memory layers. Alpha.30 can write candidate `RealWorldEvent` projections, revisions, observation memberships, extraction diagnostics, and same-partition identity assessments. An assessment only reports `same`, `possible`, or `distinct`; it never performs an automatic merge. First-person references resolve only to the current user; other named entities remain provisional and ambiguous pronouns remain ambiguous. Entity IDs are partitioned by tenant, user, scope, and visibility. Records retain source-fragment offsets and structured metadata without copying memory content, and a projection is not a claim of externally verified truth. Forgotten or inactive observed sources are logically retracted and their active memberships are closed.
 
 `nemos.realWorldEventShadow()` is available only in `mode: "shadow"` and returns an isolated experimental audit surface. `diagnose(access)` reads one authorized partition; `merge(access, ids, options)`, `split(access, id, groups, options)`, and `revert(access, operationId, options)` perform explicit reversible mutations using idempotency keys, expected revisions, operation manifests, and storage transactions. For example:
 
@@ -49,7 +62,9 @@ events.revert(access, operation.id, {
 });
 ```
 
-`access` is a `RealWorldObservationAccess` containing tenant, user, space, visibility partition, and viewer. The host must derive it from authenticated context; clients must not choose it freely. Alpha.29 has no automatic merge, complete deletion closure, event worker, replay, relation projection, statistics, or production event reader. Reversible operations have basic in-memory and SQLite regression coverage, but multi-instance concurrency, fault injection, and the quantitative acceptance gates in the design remain incomplete. `mode: "read"` remains a reserved value with no read capability. Internal tables, projection formats, and audit APIs may change; applications should remain on `off` or use `shadow` only for controlled inspection.
+Both `access` and the namespace context passed to the low-level `extractSemanticEventCandidates(memory, { tenantId, userId })` API must be constructed from trusted host authentication state. Client-asserted tenant, user, scope, or visibility values are not authorization credentials. Neither the local rules nor the structured model channel is a general event-understanding system: coreference, complex time zones, cross-sentence events, automatic merge, complete deletion closure, relationship projection, replay, statistics, a production reader, multi-instance concurrency, and fault-injection acceptance remain incomplete.
+
+`mode: "read"` remains a reserved value with no read capability. Internal tables, projection formats, extraction, and audit APIs may change; applications should remain on `off` or use `shadow` only for controlled inspection.
 
 ## Why Nemos Memory
 
@@ -97,7 +112,7 @@ A new fact value does not erase the old record. Nemos Memory retains history and
 
 ## Formal evaluation
 
-`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current local `0.7.5-alpha.29` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
+`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current local `0.7.5-alpha.30` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
 
 | Product | Overall accuracy | Six-task macro average | Abstention accuracy | End-to-end P50 |
 |---|---:|---:|---:|---:|

@@ -193,7 +193,7 @@ export class UserMemory {
       if (profile?.privacy?.sensitive) archival.sensitive = true;
       if (profile?.name && profile.name !== "default") archival.scenario = profile.name;
       if (profile?.utteranceMode) archival.utterance_mode = profile.utteranceMode;
-      this.lifecycle.appendEvent(this.tenantId, this.userId, archival, {
+      await this.lifecycle.appendEvent(this.tenantId, this.userId, archival, {
         extraction_profile_hash: scenarioFingerprint(profile),
       });
       await this.maybeEmbed(archival);

@@ -8,13 +8,13 @@ Nemos Memory 面向 AI 助理、Agent、陪伴应用和个人知识工具。它�
 
 项目以嵌入式 TypeScript SDK 交付，默认数据存储为本机 SQLite。应用可以直接接入，不需要另行部署向量数据库或记忆服务器。
 
-> 当前本地源码版本：`0.7.5-alpha.29`，尚未发布。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。alpha.29 在默认关闭的独立真实世界事件层中加入实验性的 shadow 候选投影、身份评估和可逆审计操作。它不提供事件 reader、事件查询或统计，也不改变现有召回、时间答案和 alpha.27 的有界 `event_count`。该包保持 `private`。
+> 当前本地源码版本：`0.7.5-alpha.30`，尚未发布。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。alpha.30 在默认关闭的独立真实世界事件 shadow 中加入本地语义事件候选抽取，并提供显式 opt-in 的结构化 LLM 抽取。它不提供事件 reader、事件查询或统计，也不改变现有召回、时间答案和 alpha.27 的有界 `event_count`。该包保持 `private`。
 
 长内容分块抽取的 `features.extractionConcurrency` 默认值为 `3`。使用自定义模型函数时，该函数需要支持并发调用；如果函数内部使用共享可变状态，请将 `extractionConcurrency` 设为 `1`，恢复串行抽取。
 
 ### 真实世界事件 shadow（实验性）
 
-默认配置等价于 `features.realWorldEvents.mode: "off"`：SDK 不写入事件观测或投影，旧的五层记忆与 reader 行为保持不变。显式启用 `shadow` 后，SDK 在原有写入成功后旁路记录来源观测；对 archival 原文中受控的中英文动作词、完成/计划/取消/否定状态、明确日期及 today/yesterday 与对应中文相对日期做确定性候选抽取，不额外请求模型：
+默认配置等价于 `features.realWorldEvents.mode: "off"`：SDK 不写入事件观测或投影，旧的五层记忆与 reader 行为保持不变。显式启用 `shadow` 后，SDK 在原有写入成功后旁路记录来源观测。alpha.30 默认使用本地抽取器：保留受控的中英文事件候选，并补充原文可定位的主体、谓词、对象、数量和日期表达，不额外请求模型：
 
 ```typescript
 const nemos = new Nemos({
@@ -28,7 +28,20 @@ const nemos = new Nemos({
 });
 ```
 
-shadow 数据存放在与五层记忆分离的 `real_world_*` 存储中。alpha.29 可为确定性候选写入 `RealWorldEvent` 投影、revision、observation membership 及同分区身份评估；身份评估只给出 `same`、`possible` 或 `distinct` 诊断，不会自动归并事件。记录保存来源片段位置和结构化元数据，不复制 memory 正文，也不宣称投影是已验证的客观事实。shadow 写入失败只记录警告，不应阻断原有 ingest/recall；遗忘或后续失效的已观测来源会被逻辑撤回，并关闭相应 active membership。
+LLM 抽取必须显式启用；省略 `provider` 时复用 SDK 已配置的 LLM，也可以传入隔离的 provider：
+
+```typescript
+features: {
+  realWorldEvents: {
+    mode: "shadow",
+    semanticExtraction: { mode: "llm" },
+  },
+}
+```
+
+模型输出按不可信输入处理。每个 evidence 必须精确对应 archival 原文中的唯一子串或匹配指定起止位置；主体、对象、谓词、数量和 `time_text` 也必须由该 evidence 直接支持。模型不能注入原文没有的日期；today/yesterday 及对应中文相对日期只按 memory 的 `event_at` 或 `valid_at` 锚定，绝不使用 `created_at` 充当事件时间。模型失败会保留本地受控候选并写入诊断，但启用 LLM 会让 shadow 写入等待 provider，宿主仍需自行约束超时、成本和数据发送策略。
+
+shadow 数据存放在与五层记忆分离的 `real_world_*` 存储中。alpha.30 可为候选写入 `RealWorldEvent` 投影、revision、observation membership、抽取诊断及同分区身份评估；身份评估只给出 `same`、`possible` 或 `distinct` 诊断，不会自动归并事件。第一人称只解析为当前 user；其他命名实体保持 provisional，模糊代词保持 ambiguous。实体 ID 按 tenant、user、scope 和 visibility partition 隔离。记录保存来源片段位置和结构化元数据，不复制 memory 正文，也不宣称投影是已验证的客观事实。遗忘或后续失效的已观测来源会被逻辑撤回，并关闭相应 active membership。
 
 `nemos.realWorldEventShadow()` 仅在 `mode: "shadow"` 下可用，返回隔离的实验性审计面：`diagnose(access)` 查看当前分区快照；`merge(access, ids, options)`、`split(access, id, groups, options)` 和 `revert(access, operationId, options)` 使用幂等键、预期 revision、操作清单与存储事务执行显式可逆变更。例如：
 
@@ -49,7 +62,9 @@ events.revert(access, operation.id, {
 });
 ```
 
-`access` 是包含 tenant、user、space、visibility partition 和 viewer 的 `RealWorldObservationAccess`；宿主必须从已认证上下文构造，不能接受客户端任意指定。当前没有自动 merge、完整删除闭包、事件 worker、重放、关系投影、统计或生产级事件 reader。可逆操作已有内存与 SQLite 的基础回归覆盖，但多实例并发、故障注入和设计文档中的定量验收仍未完成。`mode: "read"` 仍只是保留值，不开放读取能力。内部表、投影格式与审计 API 均可能变化，应用应保持默认 `off`，或仅将 `shadow` 用于受控检查。
+`access` 以及低层 `extractSemanticEventCandidates(memory, { tenantId, userId })` 的 namespace context 必须由宿主从可信认证状态构造，不能把客户端自报的 tenant、user、scope 或 visibility 当作权限票据。当前本地规则与结构化模型通道都不是通用事件理解器：共指、复杂时区、跨句事件、自动 merge、完整删除闭包、关系投影、重放、统计、生产 reader、多实例并发和故障注入验收仍未完成。
+
+`mode: "read"` 仍只是保留值，不开放读取能力。内部表、投影格式、抽取与审计 API 均可能变化，应用应保持默认 `off`，或仅将 `shadow` 用于受控检查。
 
 ## 为什么需要 Nemos Memory
 
@@ -97,7 +112,7 @@ Nemos Memory 围绕这些问题设计。它把“发生过的内容”和“系�
 
 ## 正式评测
 
-`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.29` 本地源码尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
+`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.30` 本地源码尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
 
 | 产品 | 总准确率 | 六类任务平均 | 拒答准确率 | 端到端耗时 P50 |
 |---|---:|---:|---:|---:|

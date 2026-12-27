@@ -910,11 +910,15 @@ export interface MemoryStats {
 
 export interface LLMProvider {
   /** system + user → 文本（一般是 JSON 字符串） */
-  chat(system: string, user: string): Promise<string>;
+  chat(system: string, user: string, options?: LLMRequestOptions): Promise<string>;
   /** provider 自描述（用于 audit / debug） */
   readonly name: string;
   /** 模型级缓存隔离标识；自定义 provider 未提供时回退到 name。 */
   readonly modelId?: string;
+}
+
+export interface LLMRequestOptions {
+  signal?: AbortSignal;
 }
 
 export interface EmbeddingProvider {
@@ -1099,7 +1103,7 @@ export type LLMConfig =
   | { provider: "zhipu"; apiKey: string; model?: string }
   | {
       provider: "custom";
-      chat: (system: string, user: string) => Promise<string>;
+      chat: (system: string, user: string, options?: LLMRequestOptions) => Promise<string>;
       name?: string;
     };
 
@@ -1271,6 +1275,16 @@ export interface RealWorldEventsConfig {
   resolverVersion?: string;
   maxAttempts?: number;
   leaseMs?: number;
+  /** Alpha 30 semantic event extraction. Local is the default; LLM is explicit opt-in. */
+  semanticExtraction?: {
+    mode: "local" | "llm";
+    /** Optional isolated provider. In llm mode the SDK LLM is used when omitted. */
+    provider?: LLMProvider;
+    /** External semantic call timeout. Defaults to 3000ms and is clamped to 100..30000ms. */
+    timeoutMs?: number;
+    /** Sensitive memories stay local unless this is explicitly true. */
+    allowSensitive?: boolean;
+  };
 }
 
 export type EventStatus =
@@ -1302,12 +1316,48 @@ export interface EventTime {
   original_text?: string;
   resolution: "explicit" | "contextual" | "inferred" | "unknown";
   confidence: number;
+  /** Present for relative time resolved against an authoritative source timestamp. */
+  anchor_time?: string;
+  anchor_source?: "event_at" | "valid_at";
 }
 
 export interface EventParticipant {
   entity_id: string;
   role: string;
   resolution: "resolved" | "provisional" | "ambiguous";
+}
+
+export interface SemanticEventCandidate {
+  fragment: { start: number; end: number };
+  evidence: string;
+  predicate: string;
+  eventType: string;
+  occurrenceState: EventOccurrenceState;
+  direction: ObservationDirection;
+  time: EventTime;
+  participants: EventParticipant[];
+  subject: string;
+  objects: string[];
+  quantity: number;
+  occurrenceOrdinal: number | null;
+  actionKey: string;
+  identityAnchor: string | null;
+  aliases: Record<string, string[]>;
+  extractionChannel: "local" | "llm";
+}
+
+export interface SemanticEventExtractionDiagnostic {
+  channel: "local" | "llm";
+  candidate_index: number;
+  accepted: boolean;
+  codes: string[];
+  fragment: { start: number; end: number } | null;
+  detail?: string;
+}
+
+export interface SemanticEventExtractionResult {
+  candidates: SemanticEventCandidate[];
+  diagnostics: SemanticEventExtractionDiagnostic[];
 }
 
 export interface RealWorldEvent {
@@ -1447,6 +1497,7 @@ export interface RealWorldEventShadowDiagnostic {
   identity_assessments: EventIdentityAssessment[];
   operations: RealWorldEventOperation[];
   projection_version: string;
+  semantic_extractions: SemanticEventExtractionDiagnostic[];
 }
 
 export const LIFECYCLE_ALGORITHM_VERSION = "0.7.1-alpha.1";

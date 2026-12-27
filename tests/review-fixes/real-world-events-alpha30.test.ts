@@ -1,0 +1,311 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  Nemos,
+  SqliteStorage,
+  extractSemanticEventCandidates,
+  type LLMConfig,
+  type Memory,
+  type RealWorldObservationAccess,
+} from "../../src/index.js";
+import { visibilityKey } from "../../src/visibility.js";
+
+test("alpha30 local extraction supports open bilingual predicates with exact evidence", async () => {
+  const memory = archival(
+    "open",
+    "Alice repaired the payment service yesterday. 小王修复了支付故障。",
+  );
+  memory.event_at = "2026-03-15T12:00:00.000Z";
+  const result = await extractSemanticEventCandidates(memory, contextFor(memory, "alice", "tenant-a"));
+  const repaired = result.candidates.find((item) => item.predicate === "repaired");
+  const fixed = result.candidates.find((item) => item.predicate === "修复");
+  assert.ok(repaired);
+  assert.ok(fixed);
+  assert.equal(memory.content.slice(repaired.fragment.start, repaired.fragment.end), repaired.evidence);
+  assert.equal(repaired.subject, "Alice");
+  assert.deepEqual(repaired.objects, ["the payment service"]);
+  assert.equal(repaired.time.start, "2026-03-14T00:00:00");
+  assert.equal(repaired.time.resolution, "contextual");
+  assert.equal(repaired.time.anchor_source, "event_at");
+  assert.equal(repaired.time.anchor_time, memory.event_at);
+  assert.equal(fixed.subject, "小王");
+  assert.deepEqual(fixed.objects, ["支付故障"]);
+  assert.ok(result.diagnostics.every((item) => item.accepted));
+});
+
+test("alpha30 local extraction is conservative for stative text, time conflicts, negation, and quantity", async () => {
+  const stativeMemory = archival("stative", "Alice is the project owner. 我觉得这个方案很好。");
+  const stative = await extractSemanticEventCandidates(stativeMemory, contextFor(stativeMemory, "alice"));
+  assert.deepEqual(stative.candidates, []);
+
+  const groundedMemory = archival(
+    "grounded",
+    "I did not attend a meeting on 2026-03-10 and 2026-03-11. Alice repaired the service 3 times today.",
+  );
+  groundedMemory.event_at = "2026-03-15T12:00:00.000Z";
+  const grounded = await extractSemanticEventCandidates(groundedMemory, contextFor(groundedMemory, "alice"));
+  const negated = grounded.candidates.find((item) => item.occurrenceState === "negated");
+  assert.ok(negated);
+  assert.equal(negated.time.start, null, "conflicting explicit dates must degrade to unknown");
+  assert.equal(negated.direction, "contradicts");
+  const repairs = grounded.candidates.filter((item) => item.predicate === "repaired");
+  assert.deepEqual(repairs.map((item) => item.occurrenceOrdinal), [1, 2, 3]);
+  assert.ok(repairs.every((item) => item.quantity === 3));
+});
+
+test("alpha30 structured provider accepts only source-grounded fields", async () => {
+  const memory = archival("llm", "Mina launched Orion on 2026-03-10.");
+  let calls = 0;
+  const provider = {
+    name: "injected-semantic-test",
+    modelId: "test:semantic",
+    chat: async () => {
+      calls += 1;
+      return JSON.stringify({ events: [
+        {
+          evidence: memory.content,
+          start: 0,
+          end: memory.content.length,
+          predicate: "launched",
+          subject: "Mina",
+          objects: ["Orion"],
+          state: "completed",
+          quantity: 1,
+          time_text: "2026-03-10",
+        },
+        {
+          evidence: memory.content,
+          predicate: "acquired",
+          subject: "Mina",
+          objects: ["Fabricated Corp"],
+          state: "completed",
+        },
+      ] });
+    },
+  };
+  const result = await extractSemanticEventCandidates(
+    memory,
+    contextFor(memory, "alice"),
+    { provider },
+  );
+  assert.equal(calls, 1);
+  assert.equal(result.candidates.filter((item) => item.extractionChannel === "llm").length, 1);
+  assert.equal(result.candidates[0]?.predicate, "launched");
+  assert.ok(result.diagnostics.some((item) => item.codes.includes("object_not_grounded")));
+});
+
+test("alpha30 provider failure is isolated and retains deterministic candidates", async () => {
+  const memory = archival("failure", "I attended a meeting on 2026-03-10.");
+  const result = await extractSemanticEventCandidates(
+    memory,
+    contextFor(memory, "alice"),
+    { provider: { name: "fail", chat: async () => { throw new Error("offline"); } } },
+  );
+  assert.equal(result.candidates.length, 1);
+  assert.equal(result.candidates[0]?.eventType, "meeting");
+  assert.deepEqual(result.diagnostics[0]?.codes, ["channel_failure"]);
+  assert.equal(memory.content, "I attended a meeting on 2026-03-10.");
+});
+
+test("alpha30 never treats created_at as event time and requires a matching authorized partition", async () => {
+  const memory = archival("anchor", "Alice repaired the service yesterday.");
+  const result = await extractSemanticEventCandidates(memory, contextFor(memory, "alice"));
+  assert.equal(result.candidates[0]?.time.start, null);
+  assert.equal(result.candidates[0]?.time.anchor_source, undefined);
+
+  await assert.rejects(() => extractSemanticEventCandidates(memory, {
+    ...contextFor(memory, "alice"),
+    spaceId: "project:other",
+  }), /context does not match memory partition/);
+  await assert.rejects(() => extractSemanticEventCandidates(memory, {
+    ...contextFor(memory, "alice"),
+    visibilityKey: "forged-partition",
+  }), /context does not match memory partition/);
+});
+
+test("alpha30 preserves explicit month and year precision without inventing a day", async () => {
+  const monthMemory = archival("month", "Alice repaired the service in 2026-04.");
+  const month = await extractSemanticEventCandidates(monthMemory, contextFor(monthMemory, "alice"));
+  assert.equal(month.candidates[0]?.time.precision, "month");
+  assert.equal(month.candidates[0]?.time.start, "2026-04-01T00:00:00");
+  assert.equal(month.candidates[0]?.time.original_text, "2026-04");
+
+  const yearMemory = archival("year", "Alice repaired the service in 2025.");
+  const year = await extractSemanticEventCandidates(yearMemory, contextFor(yearMemory, "alice"));
+  assert.equal(year.candidates[0]?.time.precision, "year");
+  assert.equal(year.candidates[0]?.time.start, "2025-01-01T00:00:00");
+  assert.equal(year.candidates[0]?.time.original_text, "2025");
+});
+
+test("alpha30 blocks sensitive external calls by default and bounds provider timeouts", async () => {
+  const sensitive = archival("sensitive", "Alice repaired the private service today.");
+  sensitive.sensitive = true;
+  sensitive.event_at = "2026-03-15T12:00:00.000Z";
+  let calls = 0;
+  const blocked = await extractSemanticEventCandidates(
+    sensitive,
+    contextFor(sensitive, "alice"),
+    { provider: { name: "must-not-run", chat: async () => { calls += 1; return "{}"; } } },
+  );
+  assert.equal(calls, 0);
+  assert.ok(blocked.candidates.some((item) => item.extractionChannel === "local"));
+  assert.ok(blocked.diagnostics.some((item) => item.codes.includes("sensitive_external_blocked")));
+
+  const ordinary = archival("timeout", "Alice repaired the service today.");
+  ordinary.event_at = "2026-03-15T12:00:00.000Z";
+  let aborted = false;
+  const started = Date.now();
+  const timedOut = await extractSemanticEventCandidates(
+    ordinary,
+    contextFor(ordinary, "alice"),
+    { provider: {
+      name: "never",
+      chat: (_system, _user, options) => new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("aborted"));
+        }, { once: true });
+      }),
+    }, timeoutMs: 100 },
+  );
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(aborted, true);
+  assert.ok(timedOut.diagnostics.some((item) => item.codes.includes("channel_failure")));
+});
+
+test("alpha30 shadow defaults local, calls LLM only by opt-in, and persists diagnostics", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "nemos-alpha30-"));
+  const path = join(dir, "memory.db");
+  let configuredCalls = 0;
+  const llm = noAnalysisLlm(() => { configuredCalls += 1; }, (text) => ({ events: [{
+    evidence: text,
+    start: 0,
+    end: text.length,
+    predicate: "launched",
+    subject: "Mina",
+    objects: ["Orion"],
+    state: "completed",
+    quantity: 1,
+    time_text: "2026-03-10",
+  }] }));
+  try {
+    const local = new Nemos({
+      storage: { type: "sqlite", path },
+      llm,
+      features: { realWorldEvents: { mode: "shadow" }, doubleCheck: false, autoLinking: false },
+      worker: { manualWorker: true },
+    });
+    const localWrite = await local.forUser("alice").ingest("Alice repaired the service yesterday.", { skipAnalysis: true });
+    assert.equal(configuredCalls, 0);
+    const localDiagnostic = local.realWorldEventShadow().diagnose(accessFor("alice", localWrite.archival));
+    assert.ok(localDiagnostic.events.some((item) => item.event_type === "task_execution"));
+    assert.ok(localDiagnostic.semantic_extractions.some((item) => item.accepted));
+    await local.close();
+
+    const reopened = new SqliteStorage(path);
+    try {
+      const persisted = reopened.listRealWorldObservations(accessFor("alice", localWrite.archival));
+      assert.ok(persisted.some((item) => item.asserted_attributes.extraction_channel === "local"));
+      assert.ok(persisted.some((item) => Array.isArray(item.asserted_attributes.semantic_extraction_diagnostics)));
+    } finally {
+      reopened.close();
+    }
+
+    const llmPath = join(dir, "llm.db");
+    const optedIn = new Nemos({
+      storage: { type: "sqlite", path: llmPath },
+      llm,
+      features: {
+        realWorldEvents: { mode: "shadow", semanticExtraction: { mode: "llm" } },
+        doubleCheck: false,
+        autoLinking: false,
+      },
+      worker: { manualWorker: true },
+    });
+    const llmWrite = await optedIn.forUser("alice").ingest("Mina launched Orion on 2026-03-10.", { skipAnalysis: true });
+    assert.equal(configuredCalls, 1);
+    const llmDiagnostic = optedIn.realWorldEventShadow().diagnose(accessFor("alice", llmWrite.archival));
+    assert.ok(llmDiagnostic.observations.some((item) => item.extractor === "nemos-structured-semantic-event-candidate"));
+    await optedIn.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("alpha30 entity normalization is partition scoped and pronoun identity stays conservative", async () => {
+  const memoryA = archival("a", "Alice repaired the service yesterday.", "project:a");
+  const a = await extractSemanticEventCandidates(
+    memoryA,
+    contextFor(memoryA, "owner"),
+  );
+  const memoryB = archival("b", "Alice repaired the service yesterday.", "project:b");
+  const b = await extractSemanticEventCandidates(
+    memoryB,
+    contextFor(memoryB, "owner"),
+  );
+  assert.notEqual(a.candidates[0]?.participants[0]?.entity_id, b.candidates[0]?.participants[0]?.entity_id);
+  const ambiguousMemory = archival("ambiguous", "She repaired the service yesterday.");
+  const ambiguous = await extractSemanticEventCandidates(
+    ambiguousMemory,
+    contextFor(ambiguousMemory, "owner"),
+  );
+  assert.equal(ambiguous.candidates[0]?.participants[0]?.resolution, "ambiguous");
+  assert.equal(ambiguous.candidates[0]?.identityAnchor, null);
+});
+
+function archival(id: string, content: string, scope = "global"): Memory {
+  return {
+    id: `archival:${id}`,
+    layer: "archival",
+    type: "raw",
+    scope,
+    content,
+    source: { authoritative: true, kind: "user", origin: "test", chain_depth: 0 },
+    arousal: { value: 0, signal_sources: [] },
+    surprise: { value: 0, basis: "test" },
+    ownership: { owner: "user", confidence: 1 },
+    created_at: "2026-03-15T12:00:00.000Z",
+    last_accessed: "2026-03-15T12:00:00.000Z",
+    access_count: 0,
+    stability: 1,
+    schema_version: "0.7",
+  };
+}
+
+function contextFor(memory: Memory, userId: string, tenantId = "default") {
+  return {
+    tenantId,
+    userId,
+    spaceId: memory.scope,
+    visibilityKey: visibilityKey(memory, userId),
+  };
+}
+
+function noAnalysisLlm(
+  onCall: () => void,
+  response: (text: string) => unknown,
+): LLMConfig {
+  return {
+    provider: "custom",
+    name: "alpha30-test",
+    chat: async (_system, user) => {
+      onCall();
+      const parsed = JSON.parse(user) as { text: string };
+      return JSON.stringify(response(parsed.text));
+    },
+  };
+}
+
+function accessFor(userId: string, memory: Memory): RealWorldObservationAccess {
+  return {
+    tenantId: "default",
+    userId,
+    spaceId: memory.scope,
+    visibilityKey: visibilityKey(memory, userId),
+    viewer: { userId },
+    includeSensitive: true,
+  };
+}

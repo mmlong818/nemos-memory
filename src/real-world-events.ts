@@ -4,6 +4,7 @@ import type { Storage } from "./storage.js";
 import type {
   EventObservation,
   EventTime,
+  LLMProvider,
   LogLevel,
   Memory,
   NemosConfig,
@@ -11,14 +12,16 @@ import type {
   RealWorldEventMode,
 } from "./types.js";
 import {
-  REAL_WORLD_EVENT_ALPHA29_VERSION,
   RealWorldEventShadowAudit,
   buildCandidateEvent,
   buildIdentityAssessments,
   eventRevision,
-  extractEventCandidates,
   trustedAccessForMemory,
 } from "./real-world-event-alpha29.js";
+import {
+  REAL_WORLD_EVENT_ALPHA30_VERSION,
+  extractSemanticEventCandidates,
+} from "./real-world-event-alpha30.js";
 import { nowIso } from "./utils/id.js";
 import { visibilityKey } from "./visibility.js";
 
@@ -50,12 +53,15 @@ export class RealWorldEventShadowObserver {
   readonly mode: RealWorldEventMode;
   private readonly resolverVersion: string;
   private readonly audit: RealWorldEventShadowAudit;
+  private readonly config: NemosConfig;
 
   constructor(
     private readonly storage: Storage,
     config: NemosConfig,
+    private readonly llm: LLMProvider,
     private readonly log: (level: LogLevel, msg: string, meta?: Record<string, unknown>) => void,
   ) {
+    this.config = config;
     this.mode = resolveRealWorldEventMode(config);
     this.resolverVersion = config.features?.realWorldEvents?.resolverVersion
       ?? DEFAULT_REAL_WORLD_EVENT_RESOLVER_VERSION;
@@ -69,9 +75,22 @@ export class RealWorldEventShadowObserver {
     return this.audit;
   }
 
-  observeCommitted(tenantId: string, userId: string, memory: Memory): void {
+  async observeCommitted(tenantId: string, userId: string, memory: Memory): Promise<void> {
     if (this.mode !== "shadow") return;
     try {
+      const semanticConfig = this.config.features?.realWorldEvents?.semanticExtraction;
+      const extraction = await extractSemanticEventCandidates(memory, {
+        tenantId,
+        userId,
+        spaceId: memory.scope,
+        visibilityKey: visibilityKey(memory, userId),
+      }, {
+        ...(semanticConfig?.mode === "llm"
+          ? { provider: semanticConfig.provider ?? this.llm }
+          : {}),
+        timeoutMs: semanticConfig?.timeoutMs,
+        allowSensitive: semanticConfig?.allowSensitive,
+      });
       const sourceWriteEventId = memory.archival_ref ?? memory.id;
       const idempotencyKey = digest({
         tenant_id: tenantId,
@@ -96,7 +115,9 @@ export class RealWorldEventShadowObserver {
         asserted_event_type: "other",
         asserted_time: observedTime(memory),
         asserted_participants: [],
-        asserted_attributes: {},
+        asserted_attributes: extraction.diagnostics.length > 0
+          ? { semantic_extraction_diagnostics: extraction.diagnostics }
+          : {},
         occurrence_ordinal: null,
         extractor: "nemos-source-shadow",
         extractor_version: REAL_WORLD_EVENT_EXTRACTOR_VERSION,
@@ -119,7 +140,7 @@ export class RealWorldEventShadowObserver {
         created_at: createdAt,
       };
       this.storage.insertRealWorldObservation(observation, operation);
-      this.observeCandidates(tenantId, userId, memory);
+      this.observeCandidates(tenantId, userId, memory, extraction.candidates);
     } catch (error) {
       this.log("warn", "[nemos real-world-events] shadow observation failed", {
         err: error instanceof Error ? error.message : String(error),
@@ -127,8 +148,12 @@ export class RealWorldEventShadowObserver {
     }
   }
 
-  private observeCandidates(tenantId: string, userId: string, memory: Memory): void {
-    const candidates = extractEventCandidates(memory, userId);
+  private observeCandidates(
+    tenantId: string,
+    userId: string,
+    memory: Memory,
+    candidates: Awaited<ReturnType<typeof extractSemanticEventCandidates>>["candidates"],
+  ): void {
     if (candidates.length === 0) return;
     const access = trustedAccessForMemory(tenantId, userId, memory);
     const sourceWriteEventId = memory.archival_ref ?? memory.id;
@@ -140,8 +165,10 @@ export class RealWorldEventShadowObserver {
         source_memory_id: memory.id,
         source_write_event_id: sourceWriteEventId,
         fragment: candidate.fragment,
+        event_type: candidate.eventType,
+        action_key: candidate.actionKey,
         occurrence_ordinal: candidate.occurrenceOrdinal,
-        extractor_version: REAL_WORLD_EVENT_ALPHA29_VERSION,
+        extractor_version: REAL_WORLD_EVENT_ALPHA30_VERSION,
       });
       const observationId = `rwo:${idempotencyKey}`;
       const observation: EventObservation = {
@@ -160,10 +187,18 @@ export class RealWorldEventShadowObserver {
         asserted_attributes: {
           occurrence_state: candidate.occurrenceState,
           action_key: candidate.actionKey,
+          predicate: candidate.predicate,
+          subject: candidate.subject,
+          objects: candidate.objects,
+          quantity: candidate.quantity,
+          aliases: candidate.aliases,
+          extraction_channel: candidate.extractionChannel,
         },
         occurrence_ordinal: candidate.occurrenceOrdinal,
-        extractor: "nemos-deterministic-event-candidate",
-        extractor_version: REAL_WORLD_EVENT_ALPHA29_VERSION,
+        extractor: candidate.extractionChannel === "llm"
+          ? "nemos-structured-semantic-event-candidate"
+          : "nemos-local-semantic-event-candidate",
+        extractor_version: REAL_WORLD_EVENT_ALPHA30_VERSION,
         source_trust_tier: memory.trust_tier ?? 2,
         idempotency_key: idempotencyKey,
         created_at: memory.created_at,

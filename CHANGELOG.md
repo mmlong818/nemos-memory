@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.5-alpha.30
+
+This is the current local source version and has not been published. No benchmark result or performance claim is attached to it.
+
+- Added local semantic event-candidate extraction for archival source text. The local path is the default inside explicit `shadow` mode and does not issue an additional model request.
+- Added explicitly opt-in structured LLM extraction through `features.realWorldEvents.semanticExtraction.mode: "llm"`. The configured SDK LLM is reused unless an isolated provider is supplied.
+- Treated model output as untrusted: evidence must match the source exactly, and subject, objects, predicate, quantity, state, and requested time text are accepted only when grounded in that evidence. Relative dates use memory time anchors; source-absent model dates are rejected.
+- Partitioned non-first-person entity identifiers by tenant, user, scope, and visibility. First-person references resolve to the current user, named entities remain provisional, and ambiguous pronouns do not receive a stable identity anchor.
+- Added persisted extraction diagnostics to the experimental shadow audit view. Provider failures retain the controlled local candidates and do not create ungrounded semantic candidates.
+- Kept the real-world event layer off by default and isolated from existing recall, temporal answers, and bounded event counting. LLM mode adds provider latency to the shadow write path; host applications remain responsible for trusted namespace/access construction, provider timeout, cost, and data-transfer policy.
+- The implementation remains experimental: there is no production event reader, event query or statistics API, automatic merge, complete deletion closure, relationship projection, replay, stable high-level access helper, multi-instance concurrency validation, or fault-injection acceptance.
+
 ## 0.7.5-alpha.29
 
 This is the current local source version and has not been published. No benchmark result or performance claim is attached to it.

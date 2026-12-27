@@ -103,15 +103,31 @@ function extractTime(text: string, memory: Memory): EventTime {
   if (zh) {
     return civilDay(`${zh[1]}-${String(Number(zh[2])).padStart(2, "0")}-${String(Number(zh[3])).padStart(2, "0")}`, "explicit");
   }
-  const createdDate = memory.created_at.slice(0, 10);
-  if (/\b(today)\b/i.test(text) || /今天/.test(text)) return civilDay(createdDate, "contextual");
-  if (/\b(yesterday)\b/i.test(text) || /昨天/.test(text)) {
-    const at = new Date(`${createdDate}T00:00:00Z`);
-    at.setUTCDate(at.getUTCDate() - 1);
-    return civilDay(at.toISOString().slice(0, 10), "contextual");
+  const anchorValue = memory.event_at ?? memory.valid_at ?? null;
+  const anchorSource = memory.event_at ? "event_at" as const : memory.valid_at ? "valid_at" as const : null;
+  const anchorDate = anchorValue && /^20\d{2}-\d{2}-\d{2}/.test(anchorValue)
+    ? anchorValue.slice(0, 10)
+    : null;
+  const contextual = (date: string, originalText: string): EventTime => ({
+    ...civilDay(date, "contextual"),
+    original_text: originalText,
+    ...(anchorValue && anchorSource ? { anchor_time: anchorValue, anchor_source: anchorSource } : {}),
+  });
+  if ((/\b(today)\b/i.test(text) || /今天/.test(text)) && anchorDate) {
+    return contextual(anchorDate, /今天/.test(text) ? "今天" : "today");
   }
-  if (memory.event_at && /^20\d{2}-\d{2}-\d{2}/.test(memory.event_at)) {
-    return civilDay(memory.event_at.slice(0, 10), "contextual");
+  if (/\b(yesterday)\b/i.test(text) || /昨天/.test(text)) {
+    if (!anchorDate) return emptyTime();
+    const at = new Date(`${anchorDate}T00:00:00Z`);
+    at.setUTCDate(at.getUTCDate() - 1);
+    return contextual(at.toISOString().slice(0, 10), /昨天/.test(text) ? "昨天" : "yesterday");
+  }
+  if (anchorDate && anchorValue && anchorSource) {
+    return {
+      ...civilDay(anchorDate, "contextual"),
+      anchor_time: anchorValue,
+      anchor_source: anchorSource,
+    };
   }
   return emptyTime();
 }
@@ -341,12 +357,13 @@ export class RealWorldEventShadowAudit {
     const limit = auditLimit(options.limit);
     const events = this.storage.listRealWorldEvents(access, { limit });
     const eventIds = new Set(events.map((event) => event.id));
+    const observations = this.storage.listRealWorldObservations(access, {
+      includeRetracted: true,
+      limit: Math.min(500, limit * 5),
+    });
     return {
       events,
-      observations: this.storage.listRealWorldObservations(access, {
-        includeRetracted: true,
-        limit: Math.min(500, limit * 5),
-      }),
+      observations,
       memberships: this.storage.listRealWorldEventMemberships(access, {
         includeInactive: true,
         limit: Math.min(500, limit * 5),
@@ -359,6 +376,12 @@ export class RealWorldEventShadowAudit {
         limit: Math.min(500, limit * 5),
       }),
       projection_version: REAL_WORLD_EVENT_PROJECTION_VERSION,
+      semantic_extractions: observations.flatMap((observation) => {
+        const value = observation.asserted_attributes.semantic_extraction_diagnostics;
+        return Array.isArray(value) ? value.filter((item): item is RealWorldEventShadowDiagnostic["semantic_extractions"][number] => (
+          Boolean(item) && typeof item === "object" && "accepted" in item && "codes" in item
+        )) : [];
+      }),
     };
   }
 

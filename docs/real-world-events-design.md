@@ -1,14 +1,16 @@
-# 独立真实世界事件层设计（alpha.29：shadow 投影与可逆审计开发中，其余为提案）
+# 独立真实世界事件层设计（alpha.30：语义 shadow 抽取与可逆审计开发中，其余为提案）
 
-> 当前实现状态：alpha.29 延续 alpha.28 的独立 `real_world_*` 存储与 `off` / `shadow` 接线，并在 shadow 中为 archival 原文加入受控词表的确定性候选抽取。候选可写入 `RealWorldEvent` 投影、revision、observation membership 和同分区 identity assessment；评估只记录 `same` / `possible` / `distinct`，不会自动归并。忘记或失效来源时会逻辑撤回 observation、关闭 active membership，并在无剩余 active 支持时撤回投影。事件表不复制 memory 正文。
+> 当前实现状态：alpha.30 延续独立 `real_world_*` 存储、候选投影、revision、observation membership、同分区 identity assessment 和显式可逆审计操作。`shadow` 默认使用本地语义抽取器，从 archival 原文生成可定位的主体、谓词、对象、状态、数量与时间候选；`semanticExtraction.mode: "llm"` 才启用结构化模型通道。评估只记录 `same` / `possible` / `distinct`，不会自动归并。忘记或失效来源时会逻辑撤回 observation、关闭 active membership，并在无剩余 active 支持时撤回投影。事件表不复制 memory 正文。
 >
-> 当前接口：`nemos.realWorldEventShadow()` 仅在 `mode: "shadow"` 下返回实验性审计面。`diagnose(access)` 查看一个授权分区；`merge`、`split` 与 `revert` 接受幂等键、预期 revision 和原因，使用 operation manifest 与存储事务执行显式变更。`access` 必须由宿主从可信认证上下文构造，包含 tenant、user、space、visibility partition 与 viewer；它不是允许客户端任意填写的权限票据。
+> 当前接口：`nemos.realWorldEventShadow()` 仅在 `mode: "shadow"` 下返回实验性审计面。`diagnose(access)` 查看一个授权分区及抽取诊断；`merge`、`split` 与 `revert` 接受幂等键、预期 revision 和原因，使用 operation manifest 与存储事务执行显式变更。低层 `extractSemanticEventCandidates` 也已导出。`access` 及其 tenant/user context 必须由宿主从可信认证上下文构造，包含 tenant、user、space、visibility partition 与 viewer；客户端自报字段不是权限票据。
 >
-> 兼容性与开关：默认 `features.realWorldEvents.mode` 为 `"off"`，不写 observation、projection 或 operation。显式设为 `"shadow"` 时只旁路写入独立存储，不额外请求模型；失败记录警告，不阻断旧 ingest/recall，也不参与旧 reader 的候选、排序、正文、`maxResults`、token 预算、时间答案或现有 `event_count`。`mode: "read"` 仍只是保留值，不开放事件 reader。关闭开关可停止新的事件层写入，无须回写或迁移现有五层记忆。
+> 兼容性与开关：默认 `features.realWorldEvents.mode` 为 `"off"`，不写 observation、projection 或 operation。显式设为 `"shadow"` 时旁路写入独立存储，默认本地抽取且不请求模型；只有 `semanticExtraction.mode: "llm"` 才调用配置的 SDK LLM 或隔离 provider。事件层不参与旧 reader 的候选、排序、正文、`maxResults`、token 预算、时间答案或现有 `event_count`。`mode: "read"` 仍只是保留值，不开放事件 reader。关闭开关可停止新的事件层写入，无须回写或迁移现有五层记忆。
 >
-> 配置与调用示例：`features: { realWorldEvents: { mode: "shadow", resolverVersion: "identity-shadow-v2" } }`；随后通过 `const audit = nemos.realWorldEventShadow()`，并以宿主授权的 `access` 调用 `audit.diagnose(access)`。显式变更可调用 `audit.merge(access, ids, { idempotencyKey, reason, expectedRevisions })`，再以返回的 operation ID 调用 `audit.revert(...)`。
+> 安全边界：模型输出按不可信输入处理。evidence 必须精确匹配 archival 原文的唯一子串或给定起止位置，主体、对象、谓词、数量和 `time_text` 也必须由同一 evidence 支持；模型不能注入原文不存在的日期。相对日期只按 memory 的 `event_at` 或 `valid_at` 锚定，禁止用 `created_at` 冒充事件时间。第一人称解析为当前 user，其他实体 ID 按 tenant/user/space/visibility 分区，命名实体保持 provisional，模糊代词保持 ambiguous。模型失败保留本地受控候选并记录诊断。
 >
-> 已知限制：确定性抽取只覆盖当前受控动作和时间表达，日期为粗粒度投影；尚无自动 merge、完整删除闭包、关系投影、worker/lease/cursor/dead-letter 行为、重放、统计或生产事件 reader。可逆操作已有内存与 SQLite 的基础回归，并覆盖 CAS、分区隔离、撤回和重开幂等，但多实例并发、故障注入及本文定量门槛仍未验收；access 构造也没有稳定的高层 helper。alpha.29 的表、投影格式和审计 API 均为实验性边界，切回 `off` 不会自动物理删除已有 shadow 数据。
+> 配置与调用示例：本地默认使用 `features: { realWorldEvents: { mode: "shadow", resolverVersion: "identity-shadow-v2" } }`；可选模型通道增加 `semanticExtraction: { mode: "llm" }`。随后通过 `const audit = nemos.realWorldEventShadow()`，并以宿主授权的 `access` 调用 `audit.diagnose(access)`。显式变更可调用 `audit.merge(access, ids, { idempotencyKey, reason, expectedRevisions })`，再以返回的 operation ID 调用 `audit.revert(...)`。
+>
+> 已知限制：本地规则和结构化模型通道都不是通用事件理解器，共指、复杂时区与跨句事件仍有限；LLM 模式会让 shadow 写入等待 provider，宿主需负责超时、成本和数据发送策略。尚无自动 merge、完整删除闭包、关系投影、worker/lease/cursor/dead-letter 行为、重放、统计或生产事件 reader。多实例并发、故障注入及本文定量门槛仍未验收，access 构造也没有稳定的高层 helper。alpha.30 的表、投影格式、抽取和审计 API 均为实验性边界，切回 `off` 不会自动物理删除已有 shadow 数据。
 
 ## 1. 目标与边界
 

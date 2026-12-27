@@ -34,12 +34,12 @@ export class LifecycleOrchestrator {
     private readonly realWorldEvents?: RealWorldEventShadowObserver,
   ) {}
 
-  appendEvent(
+  async appendEvent(
     tenantId: string,
     userId: string,
     archival: Memory,
     appendMetadata: Record<string, unknown> | null = null,
-  ): EventMetadata {
+  ): Promise<EventMetadata> {
     archival.generation = 0;
     const event = this.storage.transaction(() => {
       const existing = this.storage.getEventMetadata(archival.id);
@@ -57,13 +57,13 @@ export class LifecycleOrchestrator {
       this.writeStage(archival.id, "append", "completed", 0, appendMetadata);
       return event;
     });
-    this.realWorldEvents?.observeCommitted(tenantId, userId, archival);
+    await this.realWorldEvents?.observeCommitted(tenantId, userId, archival);
     return event;
   }
 
   async appendStructuredMemory(tenantId: string, userId: string, memory: Memory): Promise<{ memory: Memory; hasConflict: boolean }> {
     if (memory.layer === "archival") {
-      this.appendEvent(tenantId, userId, memory);
+      await this.appendEvent(tenantId, userId, memory);
       this.markSkipped(memory.id);
       return { memory, hasConflict: false };
     }
@@ -100,7 +100,7 @@ export class LifecycleOrchestrator {
     this.writeStage(memory.id, "link", "completed", memory.generation, { has_conflict: hasConflict });
     this.writeStage(memory.id, "schedule", "skipped", memory.generation, null);
     this.writeStage(memory.id, "complete", "completed", memory.generation, null);
-    this.realWorldEvents?.observeCommitted(tenantId, userId, reconciled.memory);
+    await this.realWorldEvents?.observeCommitted(tenantId, userId, reconciled.memory);
     this.realWorldEvents?.retractInactive(tenantId, userId);
     return { memory: reconciled.memory, hasConflict };
   }
@@ -177,7 +177,7 @@ export class LifecycleOrchestrator {
     const hasConflict = reconcileConflict || legacyConflict;
     this.writeStage(eventId, "link", "completed", 1, { has_conflict: hasConflict });
     for (const memory of persisted) {
-      this.realWorldEvents?.observeCommitted(tenantId, userId, memory);
+      await this.realWorldEvents?.observeCommitted(tenantId, userId, memory);
     }
     this.realWorldEvents?.retractInactive(tenantId, userId);
     return { persisted, hasConflict };
