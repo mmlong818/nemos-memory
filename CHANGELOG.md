@@ -1,8 +1,19 @@
 # Changelog
 
-## 0.7.5-alpha.26
+## 0.7.5-alpha.27
 
 This is the current local source version and has not been published. No benchmark result or performance claim is attached to it.
+
+- Added optional structured event counts for explicit English and Chinese count queries. The query plan marks `event_count_requested`, and `recall()` can return traceable groups, relevant and excluded memory IDs, and `exact`, `lower_bound`, or `ambiguous` certainty.
+- Counted same-source archival and derived evidence once when they identify the same event, kept independently timed or explicitly distinguished occurrences separate, and merged cross-source restatements only with strong subject, action, time, and identity agreement.
+- Kept plans, recommendations, negated events, and mismatched subjects or actions out of completed-event counts. Conflicting times and unresolved identity return ambiguity instead of a forced exact value; unresolved identity can expose conservative lower and upper bounds.
+- Marked result-count, token-budget, and candidate-channel truncation as incomplete retrieval, so the packet reports a lower bound instead of treating the recalled subset as a complete count.
+- Added permission-bounded recovery of authoritative same-source context for incomplete projected excerpts. Recovery stays in the current tenant/user namespace, rechecks visibility and normal evidence admission, records the source memory ID, and remains subject to the existing packet budget.
+- Event counts describe only the bounded evidence recalled for the current request. They are not a database-wide census, external verification, or a standalone natural-language answer, and the SDK does not rewrite stored evidence text.
+
+## 0.7.5-alpha.26
+
+This was a local source version and was not published. No benchmark result or performance claim is attached to it.
 
 - Added optional `requested_fact_state` and `temporal_relation` query-plan fields for explicit English and Chinese state or temporal requests.
 - Added per-item `interpretation` that keeps the state expressed by recalled evidence separate from the state requested by the query, without rewriting stored memory content.

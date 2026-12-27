@@ -8,7 +8,7 @@ Nemos Memory 面向 AI 助理、Agent、陪伴应用和个人知识工具。它�
 
 项目以嵌入式 TypeScript SDK 交付，默认数据存储为本机 SQLite。应用可以直接接入，不需要另行部署向量数据库或记忆服务器。
 
-> 当前本地源码版本：`0.7.5-alpha.26`，尚未发布。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。alpha.26 为明确询问事实状态或时间关系的召回增加本地结构化解释：查询计划可标出请求状态与时间操作，召回项可标出证据状态和事件时间，记忆包可返回排序、最早、最晚或跨度结果。无法从本次有界召回证据确定时会返回 `partial` 或 `ambiguous`，不会强制生成精确结论。alpha.25 的归档向量完整性检查与有界修复能力继续保留。该包保持 `private`。
+> 当前本地源码版本：`0.7.5-alpha.27`，尚未发布。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。alpha.27 为明确的中英文事件次数查询增加有界结构化计数：同一事件的来源与派生证据不会重复计数，独立发生的事件保持分组；检索不完整时返回下界，时间冲突或事件身份无法确定时返回歧义及可用范围，不强制给出精确值。alpha.26 的事实状态与时间关系解释、alpha.25 的归档向量完整性检查与有界修复能力继续保留。该包保持 `private`。
 
 长内容分块抽取的 `features.extractionConcurrency` 默认值为 `3`。使用自定义模型函数时，该函数需要支持并发调用；如果函数内部使用共享可变状态，请将 `extractionConcurrency` 设为 `1`，恢复串行抽取。
 
@@ -58,7 +58,7 @@ Nemos Memory 围绕这些问题设计。它把“发生过的内容”和“系�
 
 ## 正式评测
 
-`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.26` 本地源码尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
+`0.7.5-alpha.17` 完成了全量 500 题、五产品同条件 LongMemEval 对比。五个系统均完成 500 题，生成和裁判错误均为 0；Nemos Memory 以 **89.8%** 的总准确率排名第一。该结果属于 alpha.17 的历史评测运行；当前 `0.7.5-alpha.27` 本地源码尚未按同一付费协议重跑，不应把旧成绩重标为当前源码结果。
 
 | 产品 | 总准确率 | 六类任务平均 | 拒答准确率 | 端到端耗时 P50 |
 |---|---:|---:|---:|---:|
@@ -142,7 +142,7 @@ Embedding 可选。未配置时仍可使用结构化、全文和时间检索。�
 
 ### 结构化召回结果
 
-当查询明确询问推荐、意向、计划、完成、取消、否定等事实状态，或最早、最晚、顺序、时间跨度等时间关系时，`recall()` 会在普通证据包之外提供可选的本地结构化解释：
+当查询明确询问推荐、意向、计划、完成、取消、否定等事实状态，最早、最晚、顺序、时间跨度等时间关系，或受支持动作/事件发生了多少次时，`recall()` 会在普通证据包之外提供可选的本地结构化解释：
 
 ```typescript
 const packet = await memory.recall("Orion 项目从启动到发布相隔多久？", {
@@ -154,11 +154,23 @@ console.log(packet.query_plan.requested_fact_state); // 仅在识别到明确状
 console.log(packet.query_plan.temporal_relation);    // "span"
 console.log(packet.items[0]?.interpretation);        // 证据状态及可用的事件时间
 console.log(packet.temporal_answer);                 // exact、partial 或 ambiguous
+
+const countPacket = await memory.recall("我参加了多少次 Atlas 工作坊？", {
+  maxResults: 8,
+  maxTokens: 1800,
+});
+
+console.log(countPacket.query_plan.event_count_requested); // true
+console.log(countPacket.event_count);                       // exact、lower_bound 或 ambiguous
 ```
 
 这些字段是对**本次已召回证据**的确定性本地解释，不是对外部事实的核验，也不是独立于证据包的最终自然语言答案。状态识别目前依赖有限的中英文显式表达；`requested_fact_state` 表示问题所问状态，`interpretation.evidence_state` 表示单条证据实际表达的状态，两者不能混为一谈。时间解释优先使用记忆自身一致的 `event_at`，或可追溯来源事件的一致 `event_at`；消息写入时间、模糊月份、冲突日期和缺失日期不会被包装成精确事件时间。
 
 `temporal_answer.certainty` 只描述返回包内证据是否足以支持该结构化操作。相关记忆未被检索到、被权限或敏感性规则过滤、被 `maxResults` / `maxTokens` 截断、端点名称无法唯一绑定、同一时间存在多个独立事件，或来源日期互相冲突时，结果可能为 `partial` 或 `ambiguous`，并省略 `selected_memory_id`、`start`、`end` 或 `span_days`。调用方应先检查 `certainty`，再使用这些可选字段；需要完整审计时同时检查 `items`、`query_plan` 和 `explainRecall()`。`getRelevantContext()` 继续输出原始或查询投影后的证据文本，不把结构化解释写回记忆内容。
+
+`event_count` 只统计本次有界召回中与查询主体、动作和事实状态相符的证据组，不是数据库全量计数。同一来源事件的原始证据与派生证据会合为一组；具有不同精确时间或明确次数标记的发生会保持独立，跨来源证据只有在明确表示复述且主体、动作、时间和身份信号充分一致时才会合并。计划、推荐、否定事件以及不匹配的第三方事件不会混入已完成事件计数。
+
+调用方必须先检查 `event_count.certainty`：`exact` 才提供 `value`；结果数、令牌预算或候选通道达到边界时返回 `lower_bound`；时间冲突或事件身份无法确定时返回 `ambiguous`，并可通过 `lower_bound`、`upper_bound` 和 `ambiguity_reasons` 查看保守范围与原因。缺失日期不会仅因证据来自同一对话而被强行归并。对于以代词开头的不完整投影，SDK 只会在当前 tenant/user 内尝试恢复可见、可准入的权威来源上下文，并在 `excerpt_source_memory_id` 中标出来源；恢复后的文本仍受 `maxTokens` 约束，不会写回原始记忆。结构化计数不验证外部事实，也不能证明未召回的事件不存在。
 
 ### 归档向量完整性
 

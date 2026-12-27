@@ -66,6 +66,12 @@ if (packet.reliable) {
 
 `recall()` returns a structured `MemoryPacket`. `search()` provides a backward-compatible array view, `getRelevantContext()` builds prompt-ready context, and `explainRecall()` exposes the recall trace.
 
+For explicit event-occurrence questions, `MemoryPacket.event_count` provides a deterministic count. It is enabled only by an explicit occurrence count or an event-type quantity; money, distance, duration, frequency, and ordinary object quantities do not enable it. Counting uses only final `items` that passed visibility, result-count, and token budgets. Insufficient evidence produces `lower_bound` or `ambiguous`, never an exact zero inferred from missing evidence.
+
+Event counting accepts completed evidence only. Plans, recommendations, intentions, negations, cancellations, and unknown states do not contribute to the count or its lower bound. Different narratives are not assumed to be independent events merely because their wording differs; only strong independence evidence such as an explicit quantity or distinct occurrence markers may raise the trusted lower bound. Unparsed cutoff anchors such as `before`, `by`, or `as of`, and evidence that cannot be bound to a parsed range, produce `unresolved_time_scope`, an ambiguous result, and no speculative positive lower bound.
+
+When reader text contains an unresolved reference and the caller may read its same-source original, minimal continuous context is returned separately in `RecallItem.supplemental_evidence`. The original reader set is locked first under `maxResults` and `maxTokens`; only remaining tokens may be used for supplemental context. If it does not fit, supplementation alone is skipped, without deleting, replacing, or displacing any original evidence. A supplement preserves `source_memory_id`, does not overwrite an existing `excerpt`, and counts toward `estimated_tokens`. Unauthorized or over-budget sources are not exposed through supplemental evidence or event-count source lists.
+
 ### Time retrieval
 
 When `now` in `recall(query, { now })` includes an explicit UTC offset (such as `+08:00`), "today" and "yesterday" use calendar days at that fixed offset. An offset-free or omitted `now` defaults to UTC, independently of the host timezone. IANA timezones and daylight saving time (DST) are not inferred.

@@ -66,6 +66,12 @@ if (packet.reliable) {
 
 `recall()` 返回结构化 `MemoryPacket`。`search()` 提供兼容的数组视图；`getRelevantContext()` 生成提示词上下文；`explainRecall()` 返回召回轨迹。
 
+明确询问事件发生次数时，`MemoryPacket.event_count` 返回确定性统计。只有“多少次/几次”或事件类型数量等明确事件次数表达会触发；金额、距离、时长、频率及普通对象数量不会触发。统计只使用最终通过可见性、结果数量及 token 预算的 `items`，证据不足时返回 `lower_bound` 或 `ambiguous`，不会把没有证据解释为精确的零次。
+
+事件计数只接受明确完成状态。计划、建议、意向、否定、取消及未知状态不参与次数或下界。多条叙述不会因为文本不同就自动成为多个独立事件；只有明确次数、不同序号/时段等强独立证据才能提高可信下界。对于 `before`、`by`、`截至`、`之前` 等尚未严格解析的截止锚点，或无法把证据时间绑定到已解析范围的情况，结果使用 `unresolved_time_scope` 标记为歧义，且不输出推测性的正下界。
+
+当 reader 文本存在孤立指代且调用者有权读取同源原文时，最小连续上下文通过 `RecallItem.supplemental_evidence` 单独返回。系统先按原有 `maxResults` 和 `maxTokens` 锁定 reader 集合，再仅使用剩余 token 附加补充片段；空间不足时只跳过补片，不删除、替换或挤出任何原证据。补片保留 `source_memory_id`，不覆盖已有 `excerpt`，并计入 `estimated_tokens`。无权限或预算外来源不会出现在补充证据或事件统计的来源列表中。
+
 ### 时间检索
 
 `recall(query, { now })` 的 `now` 带显式 UTC offset（如 `+08:00`）时，“今天/昨天”按该固定 offset 的自然日计算；无 offset 或省略 `now` 时默认 UTC，不依赖本机时区。不推断 IANA 时区或夏令时（DST）。

@@ -728,6 +728,8 @@ export interface QueryPlan {
   requested_fact_state?: RecallFactState;
   /** Deterministic temporal operation requested by the query. */
   temporal_relation?: RecallTemporalRelation;
+  /** Deterministic event-count operation requested by the query. */
+  event_count_requested?: boolean;
 }
 
 export interface RecallOptions extends SearchOptions {
@@ -783,10 +785,20 @@ export interface RecallItem {
   memory: Memory;
   /** Query-focused projection used for packet budgeting and prompt context. */
   excerpt?: string;
+  /** @deprecated Use supplemental_evidence for separately traceable source context. */
+  excerpt_source_memory_id?: string;
+  /** Authorized same-source context; separate from excerpt and included in packet budgeting. */
+  supplemental_evidence?: RecallSupplementalEvidence[];
   score: number;
   reasons: RecallReason[];
   /** Deterministic local interpretation for downstream readers. */
   interpretation?: RecallItemInterpretation;
+}
+
+export interface RecallSupplementalEvidence {
+  source_memory_id: string;
+  excerpt: string;
+  relation: "same_source_context";
 }
 
 export interface RecallChannelTrace {
@@ -822,6 +834,35 @@ export interface MemoryPacket {
   reliable: boolean;
   refusal_reason?: "empty_query" | "no_reliable_memory";
   temporal_answer?: RecallTemporalAnswer;
+  event_count?: RecallEventCount;
+}
+
+export type RecallEventCountCertainty = "exact" | "lower_bound" | "ambiguous";
+
+export interface RecallEventGroup {
+  id: string;
+  memory_ids: string[];
+  source_memory_ids: string[];
+  evidence_states: RecallFactState[];
+  event_times: string[];
+  /** Cross-source evidence is merged only when this records the strong identity signal. */
+  identity_basis: "shared_source" | "explicit_restatement" | "independent_event";
+}
+
+export interface RecallEventCount {
+  certainty: RecallEventCountCertainty;
+  /** Present only when the available evidence supports an exact result. */
+  value?: number;
+  /** Proven minimum; also present for exact results. */
+  lower_bound: number;
+  /** Maximum count consistent with unresolved event identity; present for ambiguity. */
+  upper_bound?: number;
+  groups: RecallEventGroup[];
+  relevant_memory_ids: string[];
+  excluded_memory_ids: string[];
+  ambiguity_reasons: Array<
+    "conflicting_time" | "uncertain_identity" | "unresolved_time_scope" | "incomplete_retrieval"
+  >;
 }
 
 export interface RecallTemporalAnswer {
@@ -1216,7 +1257,7 @@ export interface NemosConfig {
 }
 
 export const LIFECYCLE_ALGORITHM_VERSION = "0.7.1-alpha.1";
-export const RECALL_ALGORITHM_VERSION = "0.7.5-alpha.26";
+export const RECALL_ALGORITHM_VERSION = "0.7.5-alpha.27";
 export const INTEGRITY_ALGORITHM_VERSION = "0.7.5-alpha.25";
 
 export type LifecycleStage = "append" | "extract" | "persist" | "link" | "schedule" | "complete";

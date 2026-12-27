@@ -8,7 +8,7 @@ Nemos Memory is built for AI assistants, agents, companion applications, and per
 
 It ships as an embedded TypeScript SDK backed by local SQLite. Applications can integrate it without deploying a separate vector database or memory server.
 
-> Current local source version: `0.7.5-alpha.26`; it has not been published. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Alpha.26 adds local structured interpretation when a recall query explicitly asks about a fact state or temporal relation: the query plan can expose the requested state and operation, recall items can expose evidence state and event time, and the packet can return ordering, earliest, latest, or span results. When the bounded recalled evidence cannot support a conclusion, the result is `partial` or `ambiguous` instead of a forced exact answer. Alpha.25 archival-vector integrity checks and bounded repair remain available. The package remains `private`.
+> Current local source version: `0.7.5-alpha.27`; it has not been published. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Alpha.27 adds bounded structured counts for explicit English and Chinese event-count queries: source and derived evidence for one event are not counted twice, while independent occurrences remain separate. Incomplete retrieval returns a lower bound; conflicting time or unresolved event identity returns ambiguity and an available range instead of a forced exact value. Alpha.26 fact-state and temporal interpretation and alpha.25 archival-vector integrity checks and bounded repair remain available. The package remains `private`.
 
 `features.extractionConcurrency` defaults to `3` for long-content chunk extraction. A custom model function must support concurrent calls; if it uses shared mutable state internally, set `extractionConcurrency` to `1` to restore serial extraction.
 
@@ -58,7 +58,7 @@ A new fact value does not erase the old record. Nemos Memory retains history and
 
 ## Formal evaluation
 
-`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current local `0.7.5-alpha.26` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
+`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current local `0.7.5-alpha.27` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
 
 | Product | Overall accuracy | Six-task macro average | Abstention accuracy | End-to-end P50 |
 |---|---:|---:|---:|---:|
@@ -142,7 +142,7 @@ Embeddings are optional. Structured, full-text, and temporal retrieval remain av
 
 ### Structured recall results
 
-When a query explicitly asks about a recommendation, intention, plan, completion, cancellation, negation, or another supported fact state, or asks for an earliest, latest, ordered, or span relationship, `recall()` can add local structured interpretation to the ordinary evidence packet:
+When a query explicitly asks about a recommendation, intention, plan, completion, cancellation, negation, or another supported fact state; asks for an earliest, latest, ordered, or span relationship; or asks how many times a supported action or event occurred, `recall()` can add local structured interpretation to the ordinary evidence packet:
 
 ```typescript
 const packet = await memory.recall("How long was it from Orion kickoff to release?", {
@@ -154,11 +154,23 @@ console.log(packet.query_plan.requested_fact_state); // Present only for an expl
 console.log(packet.query_plan.temporal_relation);    // "span"
 console.log(packet.items[0]?.interpretation);        // Evidence state and available event time
 console.log(packet.temporal_answer);                 // exact, partial, or ambiguous
+
+const countPacket = await memory.recall("How many Atlas workshops did I attend?", {
+  maxResults: 8,
+  maxTokens: 1800,
+});
+
+console.log(countPacket.query_plan.event_count_requested); // true
+console.log(countPacket.event_count);                       // exact, lower_bound, or ambiguous
 ```
 
 These fields are deterministic local interpretations of the **evidence recalled for this request**. They are not external fact verification and are not a final natural-language answer independent of the packet. State recognition currently uses a bounded set of explicit English and Chinese expressions. `requested_fact_state` describes what the query asks for, while `interpretation.evidence_state` describes what one evidence item states; consumers must not treat them as the same value. Temporal interpretation uses a memory's consistent `event_at`, or a consistent `event_at` from its traceable source event. Ingestion time, month-only values, conflicting dates, and missing dates are not presented as precise event times.
 
 `temporal_answer.certainty` only reports whether the returned packet supports the requested structured operation. A relevant memory may be absent from retrieval, filtered by access or sensitivity rules, truncated by `maxResults` / `maxTokens`, fail unique endpoint binding, tie with an independent event at the same time, or carry conflicting source dates. In those cases the answer can be `partial` or `ambiguous`, with `selected_memory_id`, `start`, `end`, or `span_days` omitted. Check `certainty` before consuming optional fields, and inspect `items`, `query_plan`, and `explainRecall()` when an audit trail is required. `getRelevantContext()` continues to render the original or query-projected evidence text; it does not write structured interpretation back into memory content.
+
+`event_count` groups only evidence in the bounded recalled packet that matches the queried subject, action, and fact state; it is not a database-wide count. Archival and derived evidence for the same source event form one group. Occurrences with distinct precise times or explicit occurrence markers remain separate, and cross-source evidence is merged only when it explicitly signals a restatement with sufficiently matching subject, action, time, and identity. Plans, recommendations, negated events, and mismatched third-party events do not enter a completed-event count.
+
+Consumers must check `event_count.certainty` first. Only `exact` exposes `value`. A result-count, token-budget, or candidate-channel boundary produces `lower_bound`. Conflicting time or unresolved event identity produces `ambiguous`, with conservative `lower_bound`, optional `upper_bound`, and `ambiguity_reasons`. Missing dates are not merged merely because evidence came from the same conversation. For an incomplete projected excerpt beginning with a reference, the SDK may recover authoritative source context only inside the current tenant/user namespace after visibility and normal evidence-admission checks, records that source in `excerpt_source_memory_id`, and still applies `maxTokens`. Recovery does not rewrite stored memory. Structured counts neither verify external facts nor prove that unrecalled events do not exist.
 
 ### Archival embedding integrity
 

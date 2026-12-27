@@ -15,6 +15,8 @@ import type {
   RecallChannel,
   RecallChannelTrace,
   RecallFactState,
+  RecallEventCount,
+  RecallEventGroup,
   RecallIntent,
   RecallItem,
   RecallOptions,
@@ -107,6 +109,7 @@ export function planRecallQuery(
     || isPastTimeRange(timeRange, options.now);
   const requestedFactState = inferRequestedFactState(normalized);
   const temporalRelation = inferTemporalRelation(normalized);
+  const eventCountRequested = isEventCountQuery(normalized);
   return {
     algorithm_version: RECALL_ALGORITHM_VERSION,
     query: normalized,
@@ -129,6 +132,7 @@ export function planRecallQuery(
     max_tokens: clamp(options.maxTokens ?? 1800, 128, 8192),
     ...(requestedFactState ? { requested_fact_state: requestedFactState } : {}),
     ...(temporalRelation ? { temporal_relation: temporalRelation } : {}),
+    ...(eventCountRequested ? { event_count_requested: true } : {}),
   };
 }
 
@@ -287,8 +291,15 @@ export class RecallService {
     items = placeCorroborationAfterProtected(items, plan);
     items = projectOversizedItems(items, plan);
     items = applyPacketBudget(items, plan, rejected);
+    items = this.attachSupplementalEvidence(
+      items,
+      plan,
+      recallOptions,
+      Math.max(0, plan.max_tokens - estimateTokens(items)),
+    );
     items = prioritizeDirectEvidenceOverBackground(items);
     const temporalAnswer = buildTemporalAnswer(items, plan);
+    const eventCount = buildEventCount(items, plan, rejected, accepted);
 
     const trace = this.makeTrace(plan, accepted, rejected, items, started);
     this.traces.put(trace);
@@ -300,6 +311,7 @@ export class RecallService {
       reliable: items.length > 0,
       ...(items.length === 0 ? { refusal_reason: "no_reliable_memory" as const } : {}),
       ...(temporalAnswer ? { temporal_answer: temporalAnswer } : {}),
+      ...(eventCount ? { event_count: eventCount } : {}),
     };
   }
 
@@ -589,7 +601,7 @@ export class RecallService {
   }
 
   private interpretRecallItems(items: RecallItem[], plan: QueryPlan): RecallItem[] {
-    if (!plan.requested_fact_state && !plan.temporal_relation) return items;
+    if (!plan.requested_fact_state && !plan.temporal_relation && !plan.event_count_requested) return items;
     const interpreted = items.map((item) => {
       const temporal = this.resolveTemporalPoint(item.memory);
       return {
@@ -658,6 +670,43 @@ export class RecallService {
     const instants = unique(points.map((point) => point.event_at));
     if (instants.length !== 1) return undefined;
     return direct ?? sourcePoints[0];
+  }
+
+  private attachSupplementalEvidence(
+    items: RecallItem[],
+    plan: QueryPlan,
+    options: RecallOptions,
+    availableTokens: number,
+  ): RecallItem[] {
+    let remainingTokens = availableTokens;
+    return items.map((item) => {
+      const readerText = recallItemContent(item);
+      if (!hasIncompleteReference(readerText)) return item;
+      const sourceIds = unique([
+        ...(item.memory.archival_ref ? [item.memory.archival_ref] : []),
+        ...(item.memory.source_event_ids ?? []).filter((id) => id !== item.memory.id),
+      ]);
+      for (const sourceId of sourceIds) {
+        const source = this.options.storage.findById(this.options.tenantId, this.options.userId, sourceId);
+        if (!source || source.layer !== "archival" || !source.source.authoritative) continue;
+        if (options.viewer && !canView(source.visibility, options.viewer)) continue;
+        if (evidenceAdmissionFailure(source, plan, options)) continue;
+        const excerpt = buildEvidenceExcerpt(source.content, plan.query, 600);
+        if (hasIncompleteReference(excerpt)) continue;
+        const supplemented: RecallItem = {
+          ...item,
+          supplemental_evidence: [
+            ...(item.supplemental_evidence ?? []),
+            { source_memory_id: source.id, excerpt, relation: "same_source_context" as const },
+          ],
+        };
+        const addedTokens = recallItemTokens(supplemented) - recallItemTokens(item);
+        if (addedTokens > remainingTokens) continue;
+        remainingTokens -= addedTokens;
+        return supplemented;
+      }
+      return item;
+    });
   }
   private async runChannel(
     channel: RecallChannel,
@@ -757,6 +806,20 @@ function inferTemporalRelation(query: string): RecallTemporalRelation | undefine
   }
   if (/\b(?:chronological|in order|sequence|order of)\b|先后|顺序|早到晚|时间线/i.test(query)) return "ordered";
   return undefined;
+}
+
+function isEventCountQuery(query: string): boolean {
+  if (/\b(?:how often|frequency|rate|per (?:day|week|month|year)|times? (?:a|per) (?:day|week|month|year))\b|频率|每(?:天|周|月|年).{0,20}(?:几次|多少次|次)/iu.test(query)) {
+    return false;
+  }
+  if (/\b(?:how much|how many (?:days|weeks|months|years|hours|minutes|seconds)|duration|distance|total (?:distance|money|cost|amount)|average)\b|(?:多少|几)(?:天|周|月|年|小时|分钟|秒|公里|千米|米|钱|元)|总(?:金额|费用|里程|距离)|平均/iu.test(query)) {
+    return false;
+  }
+  const explicitOccurrenceCount = /\bhow many times\b.{0,100}\b(?:did|have|has|was|were|do|does)\b|\b(?:did|have|has)\b.{0,100}\bhow many times\b/iu.test(query)
+    || /(?:参加|出席|参观|拜访|去了|进行|完成|举办|发生).{0,24}(?:多少次|几次)|(?:多少次|几次).{0,24}(?:参加|出席|参观|拜访|去了|进行|完成|举办|发生)/u.test(query);
+  const englishEventNounCount = /\b(?:how many|number of|total (?:number|count) of)\b(?:\s+[a-z0-9'_-]+){0,6}\s+(?:events?|visits?|trips?|appointments?|sessions?|workshops?|meetings?|activities|occurrences?)\b/iu.test(query);
+  const chineseEventNounCount = /(?:多少|几个|几场|总共|合计).{0,16}(?:活动|事件|行程|旅行|预约|会议|场次|工作坊|拜访)/u.test(query);
+  return explicitOccurrenceCount || englishEventNounCount || chineseEventNounCount;
 }
 
 function contradictsQueriedRole(plan: QueryPlan, claimMemories: Memory[]): boolean {
@@ -1785,7 +1848,7 @@ function applyPacketBudget(items: RecallItem[], plan: QueryPlan, rejected: Recal
   let tokens = 0;
   for (const item of items) {
     if (selected.length >= plan.max_results) break;
-    const itemTokens = Math.max(1, Math.ceil(recallItemContent(item).length / 4));
+    const itemTokens = recallItemTokens(item);
     if (tokens + itemTokens > plan.max_tokens) {
       rejected.push({ memory_id: item.memory.id, reason: "token_budget" });
       continue;
@@ -1858,6 +1921,297 @@ function buildTemporalAnswer(items: RecallItem[], plan: QueryPlan): RecallTempor
     };
   }
   return { relation, certainty: "ambiguous", ordered_memory_ids: orderedMemoryIds };
+}
+
+function buildEventCount(
+  items: RecallItem[],
+  plan: QueryPlan,
+  rejected: RecallRejection[],
+  channels: ChannelResult[],
+): RecallEventCount | undefined {
+  if (!plan.event_count_requested) return undefined;
+  const semanticallyRelevant = items.filter((item) => isCountSemanticallyRelevant(item, plan));
+  const allRelevant = semanticallyRelevant.filter((item) => isWithinCountTimeScope(item, plan));
+  const relevant = allRelevant.slice(0, plan.max_results);
+  const excluded = items.filter((item) => !allRelevant.includes(item)).map((item) => item.memory.id);
+  const visibleEvidenceIds = new Set([
+    ...items.map((item) => item.memory.id),
+    ...items.flatMap((item) => (item.supplemental_evidence ?? []).map((evidence) => evidence.source_memory_id)),
+  ]);
+  const groups = groupCountEvents(relevant, visibleEvidenceIds);
+  const reasons = new Set<RecallEventCount["ambiguity_reasons"][number]>();
+
+  for (const group of groups) {
+    if (group.event_times.length > 1) reasons.add("conflicting_time");
+  }
+  const explicitCount = explicitEventCount(relevant);
+  if (hasSourceTimeConflict(relevant) && explicitCount !== groups.length) reasons.add("conflicting_time");
+  const uncertainPairs = uncertainEventGroupPairs(relevant, groups);
+  if (uncertainPairs.length > 0 && explicitCount !== groups.length) reasons.add("uncertain_identity");
+  const unresolvedTimeScope = hasUnresolvedCountTimeBoundary(plan.query)
+    || semanticallyRelevant.length > allRelevant.length;
+  if (unresolvedTimeScope) reasons.add("unresolved_time_scope");
+  const hasIncompleteEvidence = relevant.some((item) =>
+    hasIncompleteReference(recallItemContent(item)) && (item.supplemental_evidence?.length ?? 0) === 0);
+  const retrievalBounded = relevant.length === 0
+    || hasIncompleteEvidence
+    || allRelevant.length > relevant.length
+    || rejected.some((entry) => entry.reason === "token_budget")
+    || channels.some((channel) => channel.memories.length >= plan.max_candidates_per_channel);
+  if (retrievalBounded) reasons.add("incomplete_retrieval");
+
+  const ambiguityReasons = [...reasons];
+  const hasSemanticAmbiguity = ambiguityReasons.some((reason) => reason !== "incomplete_retrieval");
+  const certainty = hasSemanticAmbiguity
+    ? "ambiguous" as const
+    : retrievalBounded
+      ? "lower_bound" as const
+      : "exact" as const;
+  const identityLowerBound = reasons.has("uncertain_identity")
+    ? minimumEventCount(groups.length, uncertainPairs)
+    : groups.length;
+  return {
+    certainty,
+    ...(certainty === "exact" ? { value: groups.length } : {}),
+    lower_bound: unresolvedTimeScope ? 0 : identityLowerBound,
+    ...(reasons.has("uncertain_identity") ? { upper_bound: groups.length } : {}),
+    groups,
+    relevant_memory_ids: relevant.map((item) => item.memory.id),
+    excluded_memory_ids: excluded,
+    ambiguity_reasons: ambiguityReasons,
+  };
+}
+
+function isCountSemanticallyRelevant(item: RecallItem, plan: QueryPlan): boolean {
+  if (hasUncertainCountEvidence(item.memory.content)) return false;
+  const state = item.interpretation?.evidence_state ?? classifyEvidenceState(item.memory.content).evidence_state;
+  if (state !== "completed") return false;
+  if (plan.subject_ids.includes("user:self") && eventSubjectKey(item.memory.content).startsWith("related:")) return false;
+
+  const queryActions = factActionRelations(plan.query);
+  const evidenceActions = factActionRelations(item.memory.content);
+  if (queryActions.size > 0 && ![...queryActions].some((action) => evidenceActions.has(action))) return false;
+
+  const queryTerms = countIdentityTerms(plan.query);
+  if (queryTerms.length === 0) return true;
+  const searchable = comparableEvidenceText(`${item.memory.content} ${JSON.stringify(item.memory.object_json ?? "")}`);
+  return queryTerms.some((term) => searchable.includes(term));
+}
+
+function hasUncertainCountEvidence(value: string): boolean {
+  return /\b(?:unclear|uncertain|not sure|cannot remember|can't remember|might|may have|possibly|perhaps)\b|不确定|不清楚|记不清|想不起来|可能|也许|或许/u.test(value);
+}
+
+function isWithinCountTimeScope(item: RecallItem, plan: QueryPlan): boolean {
+  if (!plan.time_range) return true;
+  const eventAt = item.interpretation?.temporal?.event_at;
+  if (!eventAt) return false;
+  const value = Date.parse(eventAt);
+  const from = plan.time_range.from ? Date.parse(plan.time_range.from) : Number.NEGATIVE_INFINITY;
+  const to = plan.time_range.to ? Date.parse(plan.time_range.to) : Number.POSITIVE_INFINITY;
+  return Number.isFinite(value) && value >= from && value <= to;
+}
+
+function hasUnresolvedCountTimeBoundary(query: string): boolean {
+  return /\b(?:before|after|since|until|through|by|as of|up to|no later than|between)\b|截至|截止|之前|以前|之后|以后|以来|为止|不晚于/u.test(query);
+}
+
+function groupCountEvents(items: RecallItem[], visibleEvidenceIds: Set<string>): RecallEventGroup[] {
+  const referencedArchivalIds = new Set(items.flatMap((item) =>
+    item.memory.layer === "archival" ? [] : [...eventSourceIds(item.memory)]));
+  const countableItems = items.filter((item) =>
+    item.memory.layer !== "archival" || !referencedArchivalIds.has(item.memory.id));
+  const groups: Array<{ items: RecallItem[]; sourceIds: Set<string>; basis: RecallEventGroup["identity_basis"] }> = [];
+  for (const item of countableItems) {
+    const sourceIds = eventSourceIds(item.memory);
+    const shared = groups.find((group) =>
+      [...sourceIds].some((id) => group.sourceIds.has(id))
+      && group.items.some((anchor) => hasCompatibleSharedSourceEvent(anchor, item)));
+    if (shared) {
+      shared.items.push(item);
+      for (const id of sourceIds) shared.sourceIds.add(id);
+      shared.basis = "shared_source";
+      continue;
+    }
+    const restated = groups.find((group) =>
+      group.items.some((anchor) => isExplicitSameEventRestatement(anchor, item)));
+    if (restated) {
+      restated.items.push(item);
+      for (const id of sourceIds) restated.sourceIds.add(id);
+      restated.basis = "explicit_restatement";
+      continue;
+    }
+    groups.push({ items: [item], sourceIds, basis: "independent_event" });
+  }
+  return groups.map((group, index) => {
+    const memoryIds = unique(group.items.map((item) => item.memory.id));
+    const sourceMemoryIds = unique([...group.sourceIds].filter((id) => visibleEvidenceIds.has(id)));
+    const states = unique(group.items.map((item) =>
+      item.interpretation?.evidence_state ?? classifyEvidenceState(item.memory.content).evidence_state)) as RecallFactState[];
+    const times = unique(group.items.flatMap((item) => {
+      const point = item.interpretation?.temporal?.event_at
+        ?? preciseEventPoint(item.memory.event_at, "memory_event_at")?.event_at;
+      return point ? [point] : [];
+    }));
+    return {
+      id: `event:${sourceMemoryIds[0] ?? memoryIds[0] ?? index + 1}`,
+      memory_ids: memoryIds,
+      source_memory_ids: sourceMemoryIds,
+      evidence_states: states,
+      event_times: times,
+      identity_basis: group.basis,
+    };
+  });
+}
+
+function hasCompatibleSharedSourceEvent(left: RecallItem, right: RecallItem): boolean {
+  const leftSubject = eventSubjectKey(left.memory.content);
+  const rightSubject = eventSubjectKey(right.memory.content);
+  if (leftSubject !== "unspecified" && rightSubject !== "unspecified" && leftSubject !== rightSubject) return false;
+  const leftActions = factActionRelations(left.memory.content);
+  const rightActions = factActionRelations(right.memory.content);
+  if (leftActions.size > 0 && rightActions.size > 0
+    && ![...leftActions].some((action) => rightActions.has(action))) return false;
+  const leftTime = preciseEventPoint(left.memory.event_at, "memory_event_at")?.event_at;
+  const rightTime = preciseEventPoint(right.memory.event_at, "memory_event_at")?.event_at;
+  if (leftTime && rightTime && leftTime === rightTime) return true;
+  if (!leftTime || !rightTime) {
+    return comparableEvidenceText(left.memory.content) === comparableEvidenceText(right.memory.content);
+  }
+  return !hasDistinctOccurrenceMarkers(left.memory.content, right.memory.content);
+}
+
+function hasDistinctOccurrenceMarkers(left: string, right: string): boolean {
+  const marker = (value: string): string | undefined => {
+    const match = value.match(/\b(?:first|second|third|fourth|morning|afternoon|evening|another|again)\b|第[一二三四1234]次|上午|下午|晚上|另一次|又一次|再次/iu);
+    return match?.[0].toLocaleLowerCase();
+  };
+  const leftMarker = marker(left);
+  const rightMarker = marker(right);
+  return Boolean(leftMarker && rightMarker && leftMarker !== rightMarker);
+}
+
+function eventSourceIds(memory: Memory): Set<string> {
+  if (memory.layer === "archival") return new Set([memory.id]);
+  const ids = unique([
+    ...(memory.archival_ref ? [memory.archival_ref] : []),
+    ...(memory.source_event_ids ?? []).filter((id) => id !== memory.id),
+  ]);
+  return new Set(ids.length > 0 ? ids : [memory.id]);
+}
+
+function isExplicitSameEventRestatement(left: RecallItem, right: RecallItem): boolean {
+  const leftText = left.memory.content;
+  const rightText = right.memory.content;
+  if (!hasRestatementSignal(leftText) && !hasRestatementSignal(rightText)) return false;
+  if (eventSubjectKey(leftText) !== eventSubjectKey(rightText)) return false;
+  const leftActions = factActionRelations(leftText);
+  const rightActions = factActionRelations(rightText);
+  if (![...leftActions].some((action) => rightActions.has(action))) return false;
+  const leftTime = preciseEventPoint(left.memory.event_at, "memory_event_at")?.event_at;
+  const rightTime = preciseEventPoint(right.memory.event_at, "memory_event_at")?.event_at;
+  if (!leftTime || leftTime !== rightTime) return false;
+  const leftTerms = new Set(countIdentityTerms(leftText));
+  const sharedTerms = countIdentityTerms(rightText).filter((term) => leftTerms.has(term));
+  return sharedTerms.length >= 2;
+}
+
+function uncertainEventGroupPairs(items: RecallItem[], groups: RecallEventGroup[]): Array<[number, number]> {
+  const groupByMemory = new Map<string, number>();
+  groups.forEach((group, index) => group.memory_ids.forEach((id) => groupByMemory.set(id, index)));
+  const pairs: Array<[number, number]> = [];
+  for (let leftIndex = 0; leftIndex < items.length; leftIndex += 1) {
+    const left = items[leftIndex]!;
+    const leftGroup = groupByMemory.get(left.memory.id);
+    if (leftGroup === undefined) continue;
+    for (let rightIndex = leftIndex + 1; rightIndex < items.length; rightIndex += 1) {
+      const right = items[rightIndex]!;
+      const rightGroup = groupByMemory.get(right.memory.id);
+      if (rightGroup === undefined || leftGroup === rightGroup) continue;
+      if (!hasCompatibleEventSubjectAndAction(left, right)) continue;
+      if (hasDistinctOccurrenceMarkers(left.memory.content, right.memory.content)) continue;
+      pairs.push(leftGroup < rightGroup ? [leftGroup, rightGroup] : [rightGroup, leftGroup]);
+    }
+  }
+  return pairs.filter((pair, index) => pairs.findIndex((entry) => entry[0] === pair[0] && entry[1] === pair[1]) === index);
+}
+
+function hasCompatibleEventSubjectAndAction(left: RecallItem, right: RecallItem): boolean {
+  const leftSubject = eventSubjectKey(left.memory.content);
+  const rightSubject = eventSubjectKey(right.memory.content);
+  if (leftSubject !== "unspecified" && rightSubject !== "unspecified" && leftSubject !== rightSubject) return false;
+  const leftActions = factActionRelations(left.memory.content);
+  const rightActions = factActionRelations(right.memory.content);
+  return leftActions.size === 0 || rightActions.size === 0
+    || [...leftActions].some((action) => rightActions.has(action));
+}
+
+function minimumEventCount(groupCount: number, uncertainPairs: Array<[number, number]>): number {
+  const parents = Array.from({ length: groupCount }, (_, index) => index);
+  const find = (value: number): number => parents[value] === value
+    ? value
+    : (parents[value] = find(parents[value]!));
+  for (const [left, right] of uncertainPairs) {
+    const leftRoot = find(left);
+    const rightRoot = find(right);
+    if (leftRoot !== rightRoot) parents[rightRoot] = leftRoot;
+  }
+  return new Set(parents.map((_, index) => find(index))).size;
+}
+
+function explicitEventCount(items: RecallItem[]): number | undefined {
+  const values = unique(items.flatMap((item) => {
+    const value = item.memory.content;
+    const numeric = value.match(/\b(\d{1,3})\s+(?:separate\s+)?(?:[a-z0-9'-]+\s+){0,3}(?:events?|visits?|trips?|sessions?|workshops?|meetings?|activities)\b/i)?.[1];
+    if (numeric) return [numeric];
+    const word = value.match(/\b(one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:separate\s+)?(?:[a-z0-9'-]+\s+){0,3}(?:events?|visits?|trips?|sessions?|workshops?|meetings?|activities)\b/i)?.[1]?.toLowerCase();
+    const words: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
+    if (word) return [String(words[word])];
+    const chinese = value.match(/([一二两三四五六七八九十\d]{1,3})\s*(?:次|场|个)(?:活动|事件|行程|旅行|预约|会议|工作坊)?/u)?.[1];
+    if (!chinese) return [];
+    const chineseValues: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+    return [String(/^\d+$/.test(chinese) ? Number(chinese) : chineseValues[chinese])];
+  }));
+  if (values.length !== 1) return undefined;
+  const parsed = Number(values[0]);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function hasSourceTimeConflict(items: RecallItem[]): boolean {
+  const byId = new Map(items.map((item) => [item.memory.id, item]));
+  return items.some((item) => {
+    if (item.memory.layer === "archival") return false;
+    const direct = preciseEventPoint(item.memory.event_at, "memory_event_at")?.event_at;
+    if (!direct) return false;
+    return [...eventSourceIds(item.memory)].some((sourceId) => {
+      const source = byId.get(sourceId);
+      const sourceTime = source && preciseEventPoint(source.memory.event_at, "memory_event_at")?.event_at;
+      return Boolean(sourceTime && sourceTime !== direct);
+    });
+  });
+}
+
+function hasRestatementSignal(value: string): boolean {
+  return /\b(?:as i (?:said|mentioned)|mentioned (?:earlier|before)|same (?:event|visit|trip|purchase)|to repeat|recounting)\b|(?:如我|我).{0,8}(?:之前|前面|刚才)(?:说|提|讲)(?:过|到)|同一(?:次|场|件)|再次说明|转述/iu.test(value);
+}
+
+function eventSubjectKey(value: string): string {
+  if (/\b(?:my|our)\s+(?:daughter|son|wife|husband|mother|father|friend|colleague)\b|我的(?:女儿|儿子|妻子|丈夫|妈妈|母亲|爸爸|父亲|朋友|同事)/iu.test(value)) {
+    return `related:${comparableEvidenceText(value.match(/\b(?:my|our)\s+(?:daughter|son|wife|husband|mother|father|friend|colleague)\b|我的(?:女儿|儿子|妻子|丈夫|妈妈|母亲|爸爸|父亲|朋友|同事)/iu)?.[0] ?? "other")}`;
+  }
+  if (/\b(?:i|me|my|we|us|our|the user)\b|我|本人|我们|用户/iu.test(value)) return "user:self";
+  return "unspecified";
+}
+
+const COUNT_STOP_WORDS = new Set([
+  "all", "did", "event", "events", "have", "how", "many", "much", "number", "times", "total",
+  "what", "when", "which", "多少", "几次", "总共", "合计", "哪些", "什么", "次数", "数量",
+]);
+
+function countIdentityTerms(value: string): string[] {
+  return unique(memorySearchTokens(value)
+    .map((term) => normalizeEvidenceTerm(term))
+    .filter((term) => term.length >= 2 && !COUNT_STOP_WORDS.has(term) && !FACT_ENTITY_STOP_WORDS.has(term)));
 }
 
 function temporalGroupId(memory: Memory): string {
@@ -1965,11 +2319,17 @@ function isSupportedAnswerItem(item: RecallItem): boolean {
 }
 
 function estimateTokens(items: RecallItem[]): number {
-  return items.reduce((sum, item) => sum + Math.max(1, Math.ceil(recallItemContent(item).length / 4)), 0);
+  return items.reduce((sum, item) => sum + recallItemTokens(item), 0);
 }
 
 function recallItemContent(item: RecallItem): string {
   return item.excerpt ?? item.memory.content;
+}
+
+function recallItemTokens(item: RecallItem): number {
+  const evidenceChars = (item.supplemental_evidence ?? [])
+    .reduce((sum, evidence) => sum + evidence.excerpt.length, 0);
+  return Math.max(1, Math.ceil((recallItemContent(item).length + evidenceChars) / 4));
 }
 
 function projectOversizedItems(items: RecallItem[], plan: QueryPlan): RecallItem[] {
@@ -2029,7 +2389,18 @@ function buildEvidenceExcerpt(content: string, query: string, maxChars = 2400): 
       const separatorLength = selected.length === 0 ? 0 : 5;
       const spanLimit = Math.min(candidate.requested ? 700 : targetSpan, remaining - separatorLength);
       if (spanLimit < 100) break;
-      const excerpt = bestEvidenceWindow(candidate.segment, terms, spanLimit, query);
+      let excerpt = ensureContinuousEvidence(
+        candidate.segment,
+        bestEvidenceWindow(candidate.segment, terms, spanLimit, query),
+        spanLimit,
+      );
+      if (
+        hasIncompleteReference(excerpt)
+        && candidate.index > 0
+        && evidenceRole(segments[candidate.index - 1]!) === evidenceRole(candidate.segment)
+      ) {
+        excerpt = precedingEvidenceContext(segments[candidate.index - 1]!, candidate.segment, spanLimit);
+      }
       selected.push({ index: candidate.index, text: excerpt });
       remaining -= excerpt.length + separatorLength;
       if (selected.length >= maxSpans) break;
@@ -2042,7 +2413,56 @@ function buildEvidenceExcerpt(content: string, query: string, maxChars = 2400): 
       return `...${body}...`;
     }
   }
-  return bestEvidenceWindow(content, terms, maxChars, query);
+  return ensureContinuousEvidence(content, bestEvidenceWindow(content, terms, maxChars, query), maxChars);
+}
+
+function precedingEvidenceContext(previous: string, current: string, maxChars: number): string {
+  if (current.length >= maxChars) return current.slice(0, maxChars);
+  const available = maxChars - current.length - 1;
+  if (available <= 3) return current;
+  const prefix = previous.length <= available ? previous : `...${previous.slice(-(available - 3))}`;
+  return `${prefix}\n${current}`;
+}
+
+function evidenceRole(value: string): string | undefined {
+  return value.match(/^(User|Assistant|System|Tool):\s/i)?.[1]?.toLocaleLowerCase();
+}
+
+function ensureContinuousEvidence(source: string, excerpt: string, maxChars: number): string {
+  if (!hasIncompleteReference(excerpt) || source.length <= excerpt.length) return excerpt;
+  const clean = excerpt.replace(/^\.{3}|\.{3}$/g, "").trim();
+  const at = clean ? source.indexOf(clean) : -1;
+  if (at < 0) return excerpt;
+  const before = source.slice(0, at);
+  const sentenceStart = Math.max(
+    before.lastIndexOf("。") + 1,
+    before.lastIndexOf("！") + 1,
+    before.lastIndexOf("？") + 1,
+    before.lastIndexOf(". ") + 2,
+    before.lastIndexOf("! ") + 2,
+    before.lastIndexOf("? ") + 2,
+    before.lastIndexOf("\n") + 1,
+  );
+  const previousEnd = Math.max(0, sentenceStart - 1);
+  const prior = source.slice(0, previousEnd);
+  const priorStart = Math.max(
+    prior.lastIndexOf("。") + 1,
+    prior.lastIndexOf("！") + 1,
+    prior.lastIndexOf("？") + 1,
+    prior.lastIndexOf(". ") + 2,
+    prior.lastIndexOf("! ") + 2,
+    prior.lastIndexOf("? ") + 2,
+    prior.lastIndexOf("\n") + 1,
+  );
+  const start = priorStart < sentenceStart ? priorStart : sentenceStart;
+  const end = Math.min(source.length, start + maxChars);
+  const continuous = source.slice(start, end).trim();
+  return `${start > 0 ? "..." : ""}${continuous}${end < source.length ? "..." : ""}`;
+}
+
+function hasIncompleteReference(value: string): boolean {
+  const clean = value.replace(/^\.{3}/, "").trim();
+  return /^(?:(?:User|Assistant):\s*)?(?:it|this|that|these|those|there|he|she|they|them|its|his|her|their)\b|^(?:(?:用户|助手)[:：]\s*)?(?:这|那|其|他|她|它|他们|她们|它们|此事|上述|前者|后者)/iu.test(clean);
 }
 
 function splitCompositionalSegment(segment: string): string[] {
