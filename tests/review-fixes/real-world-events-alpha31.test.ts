@@ -10,6 +10,7 @@ import {
   type LLMProvider,
   type RealWorldEvent,
 } from "../../src/index.js";
+import { canonicalPredicateKey, makeGroundingAliases } from "../../src/real-world-event-grounding.js";
 import { visibilityKey } from "../../src/visibility.js";
 
 test("alpha31 pair API calls the model only for grounded deterministic ambiguity", async () => {
@@ -173,7 +174,7 @@ for (const backend of ["memory", "sqlite"] as const) {
       assert.ok(diagnostic.identity_assessments.some((assessment) => (
         assessment.decision === "same"
         && assessment.reasons.includes("semantic_quotes_grounded")
-        && assessment.resolver_version.includes("alpha.31")
+        && assessment.resolver_version.includes("alpha.32")
       )));
     } finally {
       await nemos.close();
@@ -245,6 +246,13 @@ function side(
         predicate,
         subject,
         objects,
+        quantity: 1,
+        aliases: makeGroundingAliases({
+          predicateSurface: predicate,
+          predicateKey: canonicalPredicateKey(predicate)!,
+          subjectResolution: "explicit",
+          subjectKey: value.participants[0]?.entity_id ?? null,
+        }),
       },
       occurrence_ordinal: null,
       extractor: "test",

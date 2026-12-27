@@ -11,6 +11,11 @@ import {
   type Memory,
   type RealWorldObservationAccess,
 } from "../../src/index.js";
+import {
+  GROUNDING_ALIAS_KEYS,
+  groundEventObservation,
+} from "../../src/real-world-event-grounding.js";
+import type { EventObservation, SemanticEventCandidate } from "../../src/types.js";
 import { visibilityKey } from "../../src/visibility.js";
 
 test("alpha30 local extraction supports open bilingual predicates with exact evidence", async () => {
@@ -20,19 +25,23 @@ test("alpha30 local extraction supports open bilingual predicates with exact evi
   );
   memory.event_at = "2026-03-15T12:00:00.000Z";
   const result = await extractSemanticEventCandidates(memory, contextFor(memory, "alice", "tenant-a"));
-  const repaired = result.candidates.find((item) => item.predicate === "repaired");
-  const fixed = result.candidates.find((item) => item.predicate === "修复");
+  const repaired = result.candidates.find((item) => item.evidence.startsWith("Alice"));
+  const fixed = result.candidates.find((item) => item.evidence.startsWith("小王"));
   assert.ok(repaired);
   assert.ok(fixed);
   assert.equal(memory.content.slice(repaired.fragment.start, repaired.fragment.end), repaired.evidence);
   assert.equal(repaired.subject, "Alice");
   assert.deepEqual(repaired.objects, ["the payment service"]);
+  assert.equal(repaired.predicate, "repair");
+  assert.deepEqual(repaired.aliases[GROUNDING_ALIAS_KEYS.predicateSurface], ["repaired"]);
   assert.equal(repaired.time.start, "2026-03-14T00:00:00");
   assert.equal(repaired.time.resolution, "contextual");
   assert.equal(repaired.time.anchor_source, "event_at");
   assert.equal(repaired.time.anchor_time, memory.event_at);
   assert.equal(fixed.subject, "小王");
   assert.deepEqual(fixed.objects, ["支付故障"]);
+  assert.equal(fixed.predicate, "repair");
+  assert.deepEqual(fixed.aliases[GROUNDING_ALIAS_KEYS.predicateSurface], ["修复"]);
   assert.ok(result.diagnostics.every((item) => item.accepted));
 });
 
@@ -51,7 +60,7 @@ test("alpha30 local extraction is conservative for stative text, time conflicts,
   assert.ok(negated);
   assert.equal(negated.time.start, null, "conflicting explicit dates must degrade to unknown");
   assert.equal(negated.direction, "contradicts");
-  const repairs = grounded.candidates.filter((item) => item.predicate === "repaired");
+  const repairs = grounded.candidates.filter((item) => item.predicate === "repair");
   assert.deepEqual(repairs.map((item) => item.occurrenceOrdinal), [1, 2, 3]);
   assert.ok(repairs.every((item) => item.quantity === 3));
 });
@@ -78,7 +87,7 @@ test("alpha31 structured provider adds only source-grounded events missing from 
         },
         {
           evidence: memory.content,
-          predicate: "acquired",
+          predicate: "launches",
           subject: "Mina",
           objects: ["Fabricated Corp"],
           state: "completed",
@@ -116,7 +125,8 @@ test("alpha31 structured provider adds only source-grounded events missing from 
   );
   assert.equal(calls, 1);
   assert.equal(result.candidates.filter((item) => item.extractionChannel === "llm").length, 1);
-  assert.equal(result.candidates[0]?.predicate, "launches");
+  assert.equal(result.candidates[0]?.predicate, "launch");
+  assert.deepEqual(result.candidates[0]?.aliases[GROUNDING_ALIAS_KEYS.predicateSurface], ["launches"]);
   assert.ok(result.diagnostics.some((item) => item.codes.includes("object_not_grounded")));
   assert.ok(result.diagnostics.some((item) => item.codes.includes("subject_not_grounded")));
   assert.ok(result.diagnostics.some((item) => item.codes.includes("quantity_not_grounded")));
@@ -131,7 +141,7 @@ test("alpha31 provider failure is isolated and retains complete local candidates
     { provider: { name: "fail", chat: async () => { throw new Error("offline"); } } },
   );
   assert.equal(result.candidates.length, 2);
-  assert.ok(result.candidates.some((item) => item.predicate === "repaired"));
+  assert.ok(result.candidates.some((item) => item.predicate === "repair"));
   assert.ok(result.candidates.some((item) => item.eventType === "meeting"));
   assert.ok(result.diagnostics.some((item) => item.codes.includes("channel_failure")));
   assert.equal(memory.content, "Alice repaired the service. I attended a meeting on 2026-03-10.");
@@ -347,6 +357,115 @@ test("alpha30 entity normalization is partition scoped and pronoun identity stay
   assert.equal(ambiguous.candidates[0]?.identityAnchor, null);
 });
 
+test("alpha32 distinguishes explicit, reliable implicit, and unknown subjects without guessing third parties", async () => {
+  const memory = archival(
+    "subjects",
+    "我修复了支付故障。随后部署了更新。昨天修复了缓存故障。她修复了登录故障。",
+  );
+  memory.event_at = "2026-04-05T12:00:00.000Z";
+  const result = await extractSemanticEventCandidates(memory, contextFor(memory, "alice"));
+  const explicit = result.candidates.find((item) => item.evidence.startsWith("我修复"));
+  const implicit = result.candidates.find((item) => item.evidence.startsWith("随后"));
+  const unknown = result.candidates.find((item) => item.evidence.startsWith("昨天"));
+  const thirdParty = result.candidates.find((item) => item.evidence.startsWith("她修复"));
+  assert.ok(explicit);
+  assert.ok(implicit);
+  assert.ok(unknown);
+  assert.ok(thirdParty);
+  assert.deepEqual(explicit.aliases[GROUNDING_ALIAS_KEYS.subjectResolution], ["explicit"]);
+  assert.equal(explicit.participants.find((item) => item.role === "actor")?.entity_id, "user:alice");
+  assert.equal(implicit.subject, "");
+  assert.deepEqual(implicit.aliases[GROUNDING_ALIAS_KEYS.subjectResolution], ["implicit"]);
+  assert.equal(implicit.participants.find((item) => item.role === "actor")?.entity_id, "user:alice");
+  assert.equal(unknown.subject, "");
+  assert.deepEqual(unknown.aliases[GROUNDING_ALIAS_KEYS.subjectResolution], ["unknown"]);
+  assert.equal(unknown.participants.some((item) => item.role === "actor"), false);
+  assert.equal(unknown.identityAnchor, null);
+  assert.equal(thirdParty.participants.find((item) => item.role === "actor")?.resolution, "ambiguous");
+  assert.notEqual(thirdParty.participants.find((item) => item.role === "actor")?.entity_id, "user:alice");
+});
+
+test("alpha32 shared grounding preserves predicate surface and rejects cross-field tampering", async () => {
+  const memory = archival("grounding", "Alice did not repair the service 2 times on 2026-04-02.");
+  const result = await extractSemanticEventCandidates(memory, contextFor(memory, "alice"));
+  const candidate = result.candidates[0];
+  assert.ok(candidate);
+  assert.equal(candidate.predicate, "repair");
+  assert.equal(candidate.occurrenceState, "negated");
+  const observation = observationFrom(candidate);
+  const grounded = groundEventObservation(observation, candidate.evidence);
+  assert.deepEqual(grounded, {
+    subjectKey: candidate.participants.find((item) => item.role === "actor")?.entity_id,
+    predicateKey: "repair",
+    surface: "repair",
+  });
+  assert.equal(groundEventObservation({
+    ...observation,
+    asserted_attributes: { ...observation.asserted_attributes, predicate: "deploy" },
+  }, candidate.evidence), null);
+  assert.equal(groundEventObservation({
+    ...observation,
+    direction: "supports",
+  }, candidate.evidence), null);
+  assert.equal(groundEventObservation({
+    ...observation,
+    asserted_attributes: { ...observation.asserted_attributes, quantity: 3 },
+  }, candidate.evidence), null);
+  assert.equal(groundEventObservation({
+    ...observation,
+    asserted_time: { ...observation.asserted_time, original_text: "2026-04-03" },
+  }, candidate.evidence), null);
+
+  const unknownMemory = archival("grounding-unknown", "昨天修复了缓存故障。");
+  unknownMemory.event_at = "2026-04-05T12:00:00.000Z";
+  const unknown = (await extractSemanticEventCandidates(
+    unknownMemory,
+    contextFor(unknownMemory, "alice"),
+  )).candidates[0];
+  assert.ok(unknown);
+  assert.deepEqual(groundEventObservation(observationFrom(unknown), unknown.evidence), {
+    subjectKey: null,
+    predicateKey: "repair",
+    surface: "修复",
+  });
+});
+
+test("alpha32 keeps grounded LLM events with unknown subjects and never keys ambiguous pronouns", async () => {
+  const memory = archival("llm-unknown", "A restart occurred on 2026-04-02.");
+  const result = await extractSemanticEventCandidates(memory, contextFor(memory, "alice"), {
+    provider: {
+      name: "unknown-subject",
+      chat: async () => JSON.stringify({ events: [{
+        evidence: memory.content,
+        predicate: "occurred",
+        subject: "",
+        objects: [],
+        state: "completed",
+        quantity: 1,
+        time_text: "2026-04-02",
+      }] }),
+    },
+  });
+  const unknown = result.candidates.find((item) => item.predicate === "occur");
+  assert.ok(unknown);
+  assert.equal(unknown.subject, "");
+  assert.equal(unknown.participants.some((item) => item.role === "actor"), false);
+  assert.deepEqual(groundEventObservation(observationFrom(unknown), unknown.evidence), {
+    subjectKey: null,
+    predicateKey: "occur",
+    surface: "occurred",
+  });
+
+  const pronounMemory = archival("pronoun", "She repaired the service.");
+  const pronoun = (await extractSemanticEventCandidates(
+    pronounMemory,
+    contextFor(pronounMemory, "alice"),
+  )).candidates[0];
+  assert.ok(pronoun);
+  assert.equal(pronoun.participants.find((item) => item.role === "actor")?.resolution, "ambiguous");
+  assert.equal(groundEventObservation(observationFrom(pronoun), pronoun.evidence)?.subjectKey, null);
+});
+
 function archival(id: string, content: string, scope = "global"): Memory {
   return {
     id: `archival:${id}`,
@@ -363,6 +482,38 @@ function archival(id: string, content: string, scope = "global"): Memory {
     access_count: 0,
     stability: 1,
     schema_version: "0.7",
+  };
+}
+
+function observationFrom(candidate: SemanticEventCandidate): EventObservation {
+  return {
+    id: "observation:test",
+    tenant_id: "default",
+    user_id: "alice",
+    space_id: "global",
+    visibility_key: "user:alice",
+    source_memory_id: "source:test",
+    source_write_event_id: "write:test",
+    source_fragment: candidate.fragment,
+    direction: candidate.direction,
+    asserted_event_type: candidate.eventType,
+    asserted_time: candidate.time,
+    asserted_participants: candidate.participants,
+    asserted_attributes: {
+      occurrence_state: candidate.occurrenceState,
+      predicate: candidate.predicate,
+      subject: candidate.subject,
+      objects: candidate.objects,
+      quantity: candidate.quantity,
+      aliases: candidate.aliases,
+    },
+    occurrence_ordinal: candidate.occurrenceOrdinal,
+    extractor: "alpha32-test",
+    extractor_version: "0.7.5-alpha.32",
+    source_trust_tier: 2,
+    idempotency_key: "alpha32-test",
+    created_at: "2026-04-05T12:00:00.000Z",
+    retracted_at: null,
   };
 }
 

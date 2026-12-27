@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
 import { canonicalJson } from "./claims.js";
 import { extractEventCandidates, type ExtractedEventCandidate } from "./real-world-event-alpha29.js";
+import {
+  GROUNDING_ALIAS_KEYS,
+  canonicalPredicateKey,
+  groundedOccurrenceState,
+  makeGroundingAliases,
+  type GroundedSubjectResolution,
+} from "./real-world-event-grounding.js";
 import type {
   EventOccurrenceState,
   EventParticipant,
@@ -13,9 +20,11 @@ import type {
 } from "./types.js";
 import { visibilityKey } from "./visibility.js";
 
-export const REAL_WORLD_EVENT_ALPHA31_VERSION = "0.7.5-alpha.31";
-/** @deprecated Use REAL_WORLD_EVENT_ALPHA31_VERSION. */
-export const REAL_WORLD_EVENT_ALPHA30_VERSION = REAL_WORLD_EVENT_ALPHA31_VERSION;
+export const REAL_WORLD_EVENT_ALPHA32_VERSION = "0.7.5-alpha.32";
+/** @deprecated Use REAL_WORLD_EVENT_ALPHA32_VERSION. */
+export const REAL_WORLD_EVENT_ALPHA31_VERSION = REAL_WORLD_EVENT_ALPHA32_VERSION;
+/** @deprecated Use REAL_WORLD_EVENT_ALPHA32_VERSION. */
+export const REAL_WORLD_EVENT_ALPHA30_VERSION = REAL_WORLD_EVENT_ALPHA32_VERSION;
 
 export interface SemanticEventExtractionContext {
   tenantId: string;
@@ -47,11 +56,13 @@ interface RawSemanticCandidate {
   negated?: boolean;
   quantity?: number;
   time_text?: string | null;
+  subject_resolution?: GroundedSubjectResolution;
+  subject_key?: string;
 }
 
 const SYSTEM_PROMPT = `Extract asserted real-world events from Chinese or English.
-JSON only: {"events":[{"evidence":"unique exact quote","predicate":"exact verb phrase","subject":"exact quote","objects":["exact quote"],"state":"completed|planned|cancelled|negated|unknown","quantity":1,"time_text":"exact quote or null"}]}.
-Use only source text. Never infer identity, time, quantity, state, or events. No offsets. Empty events is valid.`;
+JSON only: {"events":[{"evidence":"unique exact quote","predicate":"exact verb phrase","subject":"exact quote or empty","objects":["exact quote"],"state":"completed|planned|cancelled|negated|unknown","quantity":1,"time_text":"exact quote or null"}]}.
+Use only source text. Empty subject means unknown; never guess one. Never infer identity, time, quantity, state, or events. No offsets. Empty events is valid.`;
 
 function hash(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
@@ -177,14 +188,13 @@ function extractGroundedTime(evidence: string, memory: Memory, requested?: strin
   return emptyTime();
 }
 
-function stateFromEvidence(evidence: string, supplied?: EventOccurrenceState, negated?: boolean): EventOccurrenceState {
-  const detected = /\b(did not|didn't|never|not)\b/i.test(evidence) || /没有|没(?!有)|未|并未|从未/.test(evidence)
-    ? "negated"
-    : /\b(cancel(?:led|ed)?|called off)\b/i.test(evidence) || /取消|撤销|作废/.test(evidence)
-      ? "cancelled"
-      : /\b(plan(?:ned)?|intend(?:ed)?|will|going to|scheduled?)\b/i.test(evidence) || /计划|打算|准备|将要|预计/.test(evidence)
-        ? "planned"
-        : "completed";
+function stateFromEvidence(
+  evidence: string,
+  predicateSurface: string,
+  supplied?: EventOccurrenceState,
+  negated?: boolean,
+): EventOccurrenceState {
+  const detected = groundedOccurrenceState(evidence, predicateSurface);
   if (negated !== undefined && negated !== (detected === "negated")) return "unknown";
   if (supplied && supplied !== "unknown" && supplied !== detected) return "unknown";
   return detected;
@@ -200,26 +210,15 @@ function quantityFromEvidence(evidence: string, supplied?: number): number | nul
   return grounded;
 }
 
-function normalizePredicate(value: string): string | null {
-  const normalized = value.normalize("NFKC").toLowerCase().trim()
-    .replace(/^(?:did not|didn't|will|planned to|plans to|plan to)\s+/i, "")
-    .replace(/^(?:没有|并未|未|计划|打算|准备|将要)/, "")
-    .replace(/[^\p{L}\p{N}_ -]+/gu, " ")
-    .replace(/\s+/g, " ");
-  if (!normalized || normalized.length > 64) return null;
-  const blocked = new Set(["is", "are", "was", "were", "be", "have", "has", "had", "say", "said", "think", "thought", "是", "有", "说", "觉得"]);
-  return blocked.has(normalized) ? null : normalized;
-}
-
 function eventTypeForPredicate(predicate: string): string {
   const mappings: Array<[string, RegExp]> = [
     ["medical_encounter", /hospital|clinic|doctor|就诊|看医生|体检|医院/],
-    ["meeting", /attended|meeting|conference|workshop|met|参加.{0,3}会|开会|会议|研讨会/],
-    ["purchase", /bought|buy|purchased|ordered|paid|买|购买|下单|付款/],
-    ["travel", /travel|flew|flight|departed|飞往|出发|旅行|航班/],
-    ["communication", /called|emailed|contacted|messaged|通话|致电|联系|邮件|消息/],
-    ["visit", /visited|went to|arrived at|参观|拜访|去了|到访/],
-    ["task_execution", /completed|finished|submitted|deployed|repaired|fixed|完成|执行|提交|部署|修复/],
+    ["meeting", /attend|meeting|conference|workshop|meet/],
+    ["purchase", /buy|purchase|order|pay/],
+    ["travel", /travel|fly|flight|depart/],
+    ["communication", /call|email|contact|message/],
+    ["visit", /visit|go/],
+    ["task_execution", /complete|finish|submit|deploy|repair|fix/],
   ];
   return mappings.find(([, pattern]) => pattern.test(predicate))?.[0] ?? `predicate:${predicate.replace(/\s+/g, "_")}`;
 }
@@ -260,6 +259,15 @@ function aliases(labels: string[]): Record<string, string[]> {
     result[canonical] = [...new Set([label, label.normalize("NFKC")])];
   }
   return result;
+}
+
+function subjectRelationGrounded(evidence: string, subject: string, surface: string): boolean {
+  const subjectAt = evidence.indexOf(subject);
+  const predicateAt = evidence.toLocaleLowerCase().indexOf(surface.toLocaleLowerCase());
+  if (subjectAt < 0 || predicateAt < 0) return false;
+  if (subjectAt <= predicateAt) return true;
+  const between = evidence.slice(predicateAt + surface.length, subjectAt);
+  return /\bby\s*$/i.test(between) || /(?:由|被)\s*$/.test(between);
 }
 
 function exactQuoteLocation(content: string, evidence: string): {
@@ -338,9 +346,28 @@ function fuseCandidates(
       diagnostics.push(item.diagnostic);
       continue;
     }
-    const relation = suppressCoveredSpan && candidates.some((candidate) => sameSpan(candidate, item.candidate!))
-      ? "duplicate"
-      : fusionRelation(candidates, item.candidate);
+    const coveredIndex = suppressCoveredSpan
+      ? candidates.findIndex((candidate) => sameSpan(candidate, item.candidate!))
+      : -1;
+    if (coveredIndex >= 0) {
+      const covered = candidates[coveredIndex]!;
+      const coveredResolution = covered.aliases[GROUNDING_ALIAS_KEYS.subjectResolution]?.[0] ?? "explicit";
+      const incomingResolution = item.candidate.aliases[GROUNDING_ALIAS_KEYS.subjectResolution]?.[0] ?? "explicit";
+      if (coveredResolution === "unknown" && incomingResolution !== "unknown") {
+        candidates[coveredIndex] = {
+          ...covered,
+          predicate: item.candidate.predicate,
+          subject: item.candidate.subject,
+          objects: item.candidate.objects,
+          participants: item.candidate.participants,
+          aliases: { ...covered.aliases, ...item.candidate.aliases },
+          identityAnchor: item.candidate.identityAnchor,
+        };
+        diagnostics.push({ ...item.diagnostic, codes: ["enriched_local_candidate"] });
+        continue;
+      }
+    }
+    const relation = coveredIndex >= 0 ? "duplicate" : fusionRelation(candidates, item.candidate);
     if (relation === "append") {
       candidates.push(item.candidate);
       diagnostics.push(item.diagnostic);
@@ -387,27 +414,46 @@ function validateRaw(
   if (!located.span) return reject(located.code ?? "evidence_not_exact");
   const span = located.span;
   if (nonAssertive(raw.evidence)) return reject("non_assertive_evidence");
-  if (!raw.subject || !raw.evidence.includes(raw.subject)) return reject("subject_not_grounded");
-  const objects = [...new Set(raw.objects ?? [])];
-  if (objects.some((object) => !object || !raw.evidence.includes(object))) return reject("object_not_grounded");
-  const predicate = normalizePredicate(raw.predicate);
+  const predicateSurface = raw.predicate.normalize("NFKC").trim();
+  const predicate = canonicalPredicateKey(predicateSurface);
   if (!predicate) return reject("predicate_invalid");
-  if (!raw.evidence.normalize("NFKC").toLowerCase().includes(raw.predicate.normalize("NFKC").toLowerCase().trim())) {
+  if (!raw.evidence.normalize("NFKC").toLowerCase().includes(predicateSurface.toLowerCase())) {
     return reject("predicate_not_grounded");
+  }
+  const subjectResolution: GroundedSubjectResolution = channel === "llm"
+    ? (raw.subject ? "explicit" : "unknown")
+    : raw.subject_resolution ?? (raw.subject ? "explicit" : "unknown");
+  if (subjectResolution === "explicit" && (!raw.subject || !subjectRelationGrounded(raw.evidence, raw.subject, predicateSurface))) {
+    return reject("subject_not_grounded");
+  }
+  if (subjectResolution === "implicit" && (channel !== "local" || raw.subject || raw.subject_key !== "user:self")) {
+    return reject("subject_not_grounded");
+  }
+  if (subjectResolution === "unknown" && (raw.subject || raw.subject_key)) return reject("subject_not_grounded");
+  const objects = [...new Set(raw.objects ?? [])];
+  const predicateAt = raw.evidence.toLocaleLowerCase().indexOf(predicateSurface.toLocaleLowerCase());
+  if (objects.some((object) => !object || !raw.evidence.includes(object) || raw.evidence.indexOf(object) < predicateAt)) {
+    return reject("object_not_grounded");
   }
   const quantity = quantityFromEvidence(raw.evidence, raw.quantity);
   if (quantity === null) return reject("quantity_not_grounded");
-  const state = stateFromEvidence(raw.evidence, raw.state, raw.negated);
+  const state = stateFromEvidence(raw.evidence, predicateSurface, raw.state, raw.negated);
   if (state === "unknown") return reject("state_conflict");
   const time = extractGroundedTime(raw.evidence, memory, raw.time_text);
   if (raw.time_text && time.original_text !== raw.time_text) return reject("time_not_grounded");
+  const actor = subjectResolution === "explicit"
+    ? participant(raw.subject, "actor", context, memory)
+    : subjectResolution === "implicit"
+      ? { entity_id: `user:${context.userId}`, role: "actor", resolution: "resolved" as const }
+      : null;
   const participants = [
-    participant(raw.subject, "actor", context, memory),
+    ...(actor ? [actor] : []),
     ...objects.map((object) => participant(object, "object", context, memory)),
   ];
-  const identityLabels = [raw.subject, ...objects].filter((_, position) => participants[position]?.resolution !== "ambiguous");
-  const identityAnchor = participants[0]?.resolution !== "ambiguous" && identityLabels.length > 0 && time.start
-    ? hash({ predicate, entities: identityLabels.map(entityLabel).sort(), start: time.start, state })
+  const subjectKey = actor && actor.resolution !== "ambiguous" ? actor.entity_id : null;
+  const identityLabels = [raw.subject, ...objects].filter(Boolean);
+  const identityAnchor = actor && actor.resolution !== "ambiguous" && identityLabels.length > 0 && time.start
+    ? hash({ predicate, subjectKey, entities: identityLabels.map(entityLabel).sort(), start: time.start, state })
     : null;
   const candidate: SemanticEventCandidate = {
     fragment: span,
@@ -424,7 +470,15 @@ function validateRaw(
     occurrenceOrdinal: null,
     actionKey: hash({ predicate, state, time, participants }),
     identityAnchor,
-    aliases: aliases([raw.subject, ...objects]),
+    aliases: {
+      ...aliases([raw.subject, ...objects]),
+      ...makeGroundingAliases({
+        predicateSurface,
+        predicateKey: predicate,
+        subjectResolution,
+        subjectKey,
+      }),
+    },
     extractionChannel: channel,
   };
   return {
@@ -436,7 +490,19 @@ function validateRaw(
 function fromLegacy(candidate: ExtractedEventCandidate, memory: Memory, context: SemanticEventExtractionContext): SemanticEventCandidate {
   const evidence = memory.content.slice(candidate.fragment.start, candidate.fragment.end);
   const subject = /\b(I|me|my|we|our)\b/i.exec(evidence)?.[0] ?? /我(?:们)?/.exec(evidence)?.[0] ?? "";
-  const predicate = candidate.eventType;
+  const surfaces: Record<string, RegExp> = {
+    medical_encounter: /\b(?:visited|hospital|clinic|doctor)\b|就诊|看医生|体检|医院/i,
+    meeting: /\b(?:attended|meeting|conference|workshop|met)\b|参加|开会|会议|研讨会/i,
+    purchase: /\b(?:bought|purchased|ordered|paid)\b|购买|买了?|下单|付款/i,
+    travel: /\b(?:traveled|travelled|flew|departed)\b|旅行|出发|飞往|航班/i,
+    communication: /\b(?:called|emailed|contacted|messaged)\b|通话|致电|联系|发邮件|发消息/i,
+    visit: /\b(?:visited|went|arrived)\b|参观|拜访|去了?|到访/i,
+    task_execution: /\b(?:completed|finished|submitted|deployed|executed)\b|完成|执行|提交|部署/i,
+  };
+  const predicateSurface = evidence.match(surfaces[candidate.eventType] ?? /$^/)?.[0] ?? candidate.eventType;
+  const predicate = canonicalPredicateKey(predicateSurface) ?? candidate.eventType;
+  const actor = candidate.participants.find((item) => item.role === "actor");
+  const subjectResolution: GroundedSubjectResolution = subject && actor ? "explicit" : "unknown";
   return {
     ...candidate,
     time: extractGroundedTime(evidence, memory),
@@ -445,7 +511,15 @@ function fromLegacy(candidate: ExtractedEventCandidate, memory: Memory, context:
     subject,
     objects: [],
     quantity: 1,
-    aliases: subject ? aliases([subject]) : {},
+    aliases: {
+      ...(subject ? aliases([subject]) : {}),
+      ...makeGroundingAliases({
+        predicateSurface,
+        predicateKey: predicate,
+        subjectResolution,
+        subjectKey: actor?.entity_id ?? null,
+      }),
+    },
     extractionChannel: "local",
     participants: candidate.participants.length > 0
       ? candidate.participants
@@ -455,15 +529,36 @@ function fromLegacy(candidate: ExtractedEventCandidate, memory: Memory, context:
 
 function localOpenCandidates(memory: Memory): RawSemanticCandidate[] {
   const result: RawSemanticCandidate[] = [];
+  let priorExplicitUser = false;
   for (const clause of clauses(memory.content)) {
     const english = clause.text.match(/^\s*(I|We|He|She|They|i|we|he|she|they|[A-Z][\p{L}'’-]*(?:\s+[A-Z][\p{L}'’-]*)?)\s+(did not\s+|didn't\s+|never\s+|will\s+|planned to\s+|plans to\s+)?([a-z][a-z'-]{2,})(?:\s+)(.+)$/u);
     if (english) {
       const verb = english[3]!;
-      const eventive = /(?:ed|ing|en)$/.test(verb) || /^(?:went|made|took|gave|sent|built|fixed|wrote|ran|won|lost|left|joined|created|repaired|signed|launched)$/i.test(verb);
+      const eventive = Boolean(english[2]) || /(?:ed|ing|en)$/.test(verb) || /^(?:went|made|took|gave|sent|built|fixed|wrote|ran|won|lost|left|joined|created|repaired|signed|launched)$/i.test(verb);
       if (eventive) {
         const object = english[4]!.replace(/\s+(?:on|at|yesterday|today|tomorrow)\b.*$/i, "").trim();
-        result.push({ evidence: clause.text, start: clause.start, end: clause.end, predicate: verb, subject: english[1]!, objects: object ? [object] : [] });
+        result.push({ evidence: clause.text, start: clause.start, end: clause.end, predicate: verb, subject: english[1]!, objects: object ? [object] : [], subject_resolution: "explicit" });
       }
+      priorExplicitUser = /^(?:i|we)$/i.test(english[1]!);
+      continue;
+    }
+    const connectorOmitted = clause.text.match(/^\s*(随后|然后|接着)[，,]?([\p{Script=Han}]{1,6}?)(?:了|过)([^，,]{1,40})$/u);
+    const temporalOmitted = clause.text.match(/^\s*(前天|昨天|今天|明天|20\d{2}年\d{1,2}月\d{1,2}日?)([\p{Script=Han}]{1,6}?)(?:了|过)([^，,]{1,40})$/u);
+    if (connectorOmitted || temporalOmitted) {
+      const implicit = Boolean(connectorOmitted) && priorExplicitUser;
+      const predicate = connectorOmitted?.[2] ?? temporalOmitted![2]!;
+      const object = connectorOmitted?.[3] ?? temporalOmitted![3]!;
+      result.push({
+        evidence: clause.text,
+        start: clause.start,
+        end: clause.end,
+        predicate,
+        subject: "",
+        objects: object.trim() ? [object.trim()] : [],
+        subject_resolution: implicit ? "implicit" : "unknown",
+        ...(implicit ? { subject_key: "user:self" } : {}),
+      });
+      priorExplicitUser = implicit;
       continue;
     }
     const chineseAspect = clause.text.match(/^\s*([\p{Script=Han}]{2,10})(?:了|过)([^，,]{1,40})$/u);
@@ -475,10 +570,30 @@ function localOpenCandidates(memory: Memory): RawSemanticCandidate[] {
       const subject = prefix.slice(0, subjectLength);
       const predicate = prefix.slice(subjectLength);
       const object = chineseAspect[2]!.replace(/(?:前天|昨天|今天|明天|20\d{2}年\d{1,2}月\d{1,2}日?).*$/, "").trim();
-      if (predicate) result.push({ evidence: clause.text, start: clause.start, end: clause.end, predicate, subject, objects: object ? [object] : [] });
+      if (predicate) result.push({ evidence: clause.text, start: clause.start, end: clause.end, predicate, subject, objects: object ? [object] : [], subject_resolution: "explicit" });
+      priorExplicitUser = /^(?:我|我们)$/.test(subject);
     } else if (chineseModal) {
       const object = chineseModal[4]!.replace(/(?:前天|昨天|今天|明天|20\d{2}年\d{1,2}月\d{1,2}日?).*$/, "").trim();
-      result.push({ evidence: clause.text, start: clause.start, end: clause.end, predicate: chineseModal[3]!, subject: chineseModal[1]!, objects: object ? [object] : [] });
+      result.push({ evidence: clause.text, start: clause.start, end: clause.end, predicate: chineseModal[3]!, subject: chineseModal[1]!, objects: object ? [object] : [], subject_resolution: "explicit" });
+      priorExplicitUser = /^(?:我|我们)$/.test(chineseModal[1]!);
+    } else {
+      const omitted = clause.text.match(/^\s*(?:(随后|然后|接着)[，,]?)?(?:(?:前天|昨天|今天|明天|20\d{2}年\d{1,2}月\d{1,2}日?))?([\p{Script=Han}]{1,6}?)(?:了|过)([^，,]{1,40})$/u);
+      if (omitted) {
+        const implicit = Boolean(omitted[1]) && priorExplicitUser;
+        result.push({
+          evidence: clause.text,
+          start: clause.start,
+          end: clause.end,
+          predicate: omitted[2]!,
+          subject: "",
+          objects: omitted[3]!.trim() ? [omitted[3]!.trim()] : [],
+          subject_resolution: implicit ? "implicit" : "unknown",
+          ...(implicit ? { subject_key: "user:self" } : {}),
+        });
+        priorExplicitUser = implicit;
+      } else {
+        priorExplicitUser = false;
+      }
     }
   }
   return result;

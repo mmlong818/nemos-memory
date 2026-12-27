@@ -41,6 +41,16 @@ export {
   type SemanticIdentityPairResult,
   type SemanticIdentityPairSide,
 } from "./real-world-event-alpha31.js";
+export {
+  REAL_WORLD_EVENT_ALPHA32_VERSION,
+  adjudicateSemanticIdentityPairWithDiagnostics,
+  diagnoseSemanticIdentityPair,
+  type SemanticIdentityAdjudicationMode,
+  type SemanticIdentityAdjudicationOptions,
+  type SemanticIdentityAdjudicationResult,
+  type SemanticIdentityGateClass,
+  type SemanticIdentityGateDiagnostic,
+} from "./real-world-event-alpha32.js";
 
 // v0.8：五层可见性辅助函数
 export {

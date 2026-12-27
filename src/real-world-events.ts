@@ -25,10 +25,13 @@ import {
   extractSemanticEventCandidates,
 } from "./real-world-event-alpha30.js";
 import {
-  REAL_WORLD_EVENT_ALPHA31_VERSION,
-  adjudicateSemanticIdentityPair,
   type SemanticIdentityPairSide,
 } from "./real-world-event-alpha31.js";
+import {
+  REAL_WORLD_EVENT_ALPHA32_VERSION,
+  adjudicateSemanticIdentityPairWithDiagnostics,
+  type SemanticIdentityAdjudicationMode,
+} from "./real-world-event-alpha32.js";
 import { nowIso } from "./utils/id.js";
 import { visibilityKey } from "./visibility.js";
 
@@ -167,8 +170,9 @@ export class RealWorldEventShadowObserver {
     const eventSeq = this.storage.getEventMetadata(sourceWriteEventId)?.event_seq ?? 0;
     const identityConfig = this.config.features?.realWorldEvents?.semanticIdentity;
     const extractionConfig = this.config.features?.realWorldEvents?.semanticExtraction;
-    const identityEnabled = identityConfig?.mode === "llm" && extractionConfig?.mode === "llm";
-    let identityBudget = identityEnabled
+    const identityActive = identityConfig?.mode === "diagnostic" || identityConfig?.mode === "llm";
+    const identityModelEnabled = identityConfig?.mode === "llm" && extractionConfig?.mode === "llm";
+    let identityBudget = identityModelEnabled
       ? Math.max(0, Math.min(4, Math.floor(identityConfig.maxPairsPerWrite ?? 1)))
       : 0;
     for (const [index, candidate] of candidates.entries()) {
@@ -240,7 +244,7 @@ export class RealWorldEventShadowObserver {
       let assessments = buildIdentityAssessments(
         existingEvents, event, this.resolverVersion,
       );
-      if (identityBudget > 0) {
+      if (identityActive) {
         const result = await this.adjudicatePossibleIdentities(
           access,
           memory,
@@ -249,7 +253,8 @@ export class RealWorldEventShadowObserver {
           existingEvents,
           assessments,
           identityBudget,
-          extractionConfig?.provider ?? this.llm,
+          identityModelEnabled ? extractionConfig?.provider ?? this.llm : undefined,
+          identityConfig.mode === "llm" ? "adjudicate" : "diagnostic",
           identityConfig?.timeoutMs,
           extractionConfig?.allowSensitive,
         );
@@ -314,7 +319,8 @@ export class RealWorldEventShadowObserver {
     existingEvents: RealWorldEvent[],
     assessments: EventIdentityAssessment[],
     budget: number,
-    provider: LLMProvider,
+    provider: LLMProvider | undefined,
+    mode: SemanticIdentityAdjudicationMode,
     timeoutMs: number | undefined,
     allowSensitive: boolean | undefined,
   ): Promise<{ assessments: EventIdentityAssessment[]; modelCalls: number }> {
@@ -327,7 +333,7 @@ export class RealWorldEventShadowObserver {
     let modelCalls = 0;
     const resolved: EventIdentityAssessment[] = [];
     for (const assessment of assessments) {
-      if (assessment.decision !== "possible" || modelCalls >= budget) {
+      if (assessment.decision !== "possible") {
         resolved.push(assessment);
         continue;
       }
@@ -340,19 +346,20 @@ export class RealWorldEventShadowObserver {
         resolved.push(assessment);
         continue;
       }
-      const result = await adjudicateSemanticIdentityPair({
+      const effectiveMode: SemanticIdentityAdjudicationMode = mode === "adjudicate" && modelCalls < budget
+        ? "adjudicate"
+        : "diagnostic";
+      const result = await adjudicateSemanticIdentityPairWithDiagnostics({
         left: existingSide,
         right: candidateSide,
-      }, { provider, timeoutMs, allowSensitive });
+      }, { mode: effectiveMode, provider, timeoutMs, allowSensitive });
       if (result.usedModel) modelCalls += 1;
       resolved.push({
         ...assessment,
         decision: result.decision,
         score: result.confidence,
         reasons: [...assessment.reasons, ...result.reasons],
-        resolver_version: result.usedModel
-          ? `${assessment.resolver_version}+${REAL_WORLD_EVENT_ALPHA31_VERSION}`
-          : assessment.resolver_version,
+        resolver_version: `${assessment.resolver_version}+${REAL_WORLD_EVENT_ALPHA32_VERSION}`,
       });
     }
     return { assessments: resolved, modelCalls };

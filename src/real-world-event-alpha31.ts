@@ -5,6 +5,7 @@ import type {
   RealWorldEvent,
 } from "./types.js";
 import { assessEventIdentity } from "./real-world-event-alpha29.js";
+import { groundEventObservation } from "./real-world-event-grounding.js";
 
 export const REAL_WORLD_EVENT_ALPHA31_VERSION = "0.7.5-alpha.31";
 
@@ -49,6 +50,9 @@ interface GroundedSide {
   event: RealWorldEvent;
   observation: EventObservation;
   evidence: string;
+  subjectKey: string | null;
+  predicateKey: string;
+  surface: string;
   supportTerms: string[];
   sensitive: boolean;
 }
@@ -92,17 +96,9 @@ function groundedSide(side: SemanticIdentityPairSide): GroundedSide | null {
   ) return null;
   const evidence = source.content.slice(fragment.start, fragment.end);
   if (!evidence.trim() || evidence.length > MAX_EVIDENCE_CHARS) return null;
+  const grounded = groundEventObservation(observation, evidence);
+  if (!grounded) return null;
   const attributes = observation.asserted_attributes;
-  const predicate = attributes.predicate;
-  const subject = attributes.subject;
-  if (
-    typeof predicate !== "string"
-    || !predicate.trim()
-    || !evidence.toLocaleLowerCase().includes(predicate.trim().toLocaleLowerCase())
-    || typeof subject !== "string"
-    || !subject.trim()
-    || !evidence.includes(subject)
-  ) return null;
   const objects = attributes.objects;
   if (
     objects !== undefined
@@ -110,13 +106,21 @@ function groundedSide(side: SemanticIdentityPairSide): GroundedSide | null {
   ) return null;
   const originalTime = observation.asserted_time.original_text;
   if (originalTime && !evidence.includes(originalTime)) return null;
-  const supportTerms = [predicate, ...(Array.isArray(objects) ? objects : []), originalTime]
+  const supportTerms = [
+    typeof attributes.predicate === "string" ? attributes.predicate : grounded.predicateKey,
+    ...(Array.isArray(objects) ? objects : []),
+    originalTime,
+    grounded.surface,
+  ]
     .filter((value): value is string => typeof value === "string" && value.trim().length >= 2);
   if (supportTerms.length === 0) return null;
   return {
     event,
     observation,
     evidence,
+    subjectKey: grounded.subjectKey,
+    predicateKey: grounded.predicateKey,
+    surface: grounded.surface,
     supportTerms,
     sensitive: source.sensitive === true,
   };
@@ -209,6 +213,9 @@ export async function adjudicateSemanticIdentityPair(
     raw = parseDecision(await boundedChat(options.provider, SYSTEM_PROMPT, JSON.stringify({
       left: {
         evidence: left.evidence,
+        subject_key: left.subjectKey,
+        predicate_key: left.predicateKey,
+        surface: left.surface,
         event_type: left.event.event_type,
         time: left.event.time,
         participants: left.event.participants,
@@ -216,6 +223,9 @@ export async function adjudicateSemanticIdentityPair(
       },
       right: {
         evidence: right.evidence,
+        subject_key: right.subjectKey,
+        predicate_key: right.predicateKey,
+        surface: right.surface,
         event_type: right.event.event_type,
         time: right.event.time,
         participants: right.event.participants,

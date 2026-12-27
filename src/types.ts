@@ -1285,9 +1285,10 @@ export interface RealWorldEventsConfig {
     /** Sensitive memories stay local unless this is explicitly true. */
     allowSensitive?: boolean;
   };
-  /** Alpha 31 pair adjudication. Reuses the opt-in semanticExtraction LLM provider. */
+  /** Alpha 32 identity gate and pair adjudication. Reuses the opt-in semanticExtraction LLM provider. */
   semanticIdentity?: {
-    mode: "off" | "llm";
+    /** diagnostic records gate reasons without a model; llm performs bounded eligible reviews. */
+    mode: "off" | "diagnostic" | "llm";
     /** Additional pair calls allowed per committed memory. Defaults to 1 and is capped at 4. */
     maxPairsPerWrite?: number;
     /** Per-pair timeout. Defaults to 1500ms and is capped at 5000ms. */
