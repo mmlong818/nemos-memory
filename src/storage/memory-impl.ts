@@ -1,6 +1,7 @@
 // storage/memory-impl.ts — Storage 的纯内存实现（仅测试用）
 
-import { canView, defaultVisibility } from "../visibility.js";
+import { canView, defaultVisibility, visibilityKey } from "../visibility.js";
+import { canonicalJson } from "../claims.js";
 import {
   GLOBAL_DOMAIN_ID,
   LAYERS,
@@ -20,6 +21,8 @@ import {
   type ProvenanceEdge,
   type IdentityOperation,
   type Prospective,
+  type EventObservation,
+  type RealWorldEventOperation,
   type RecallTimeRange,
   type ReflectionState,
   type Storyline,
@@ -35,6 +38,7 @@ import type {
   SearchFilter,
   Storage,
   StorageNamespace,
+  RealWorldObservationAccess,
   StorylineQuery,
 } from "./types.js";
 import { cosineSimLocal } from "./row-mapper.js";
@@ -83,14 +87,188 @@ export class InMemoryStorage implements Storage {
   private readonly memDomains = new Map<string, MemoryDomain[]>(); // key: t|u|memoryId
   private readonly affinity = new Map<string, DomainAffinity>(); // key: t|u|a|b
   private readonly prospectives = new Map<string, Prospective>(); // key: t|u|id
+  private readonly realWorldObservations = new Map<string, EventObservation>();
+  private readonly realWorldObservationKeys = new Map<string, string>();
+  private readonly realWorldEventOperations = new Map<string, RealWorldEventOperation>();
 
   private key(t: string, u: string, layer: Layer, id: string): string {
     return `${t}|${u}|${layer}|${id}`;
   }
 
+  private canAccessRealWorldObservation(
+    observation: EventObservation,
+    access: RealWorldObservationAccess,
+  ): boolean {
+    if (
+      observation.tenant_id !== access.tenantId
+      || observation.user_id !== access.userId
+      || observation.space_id !== access.spaceId
+      || observation.visibility_key !== access.visibilityKey
+      || access.viewer.userId !== access.userId
+    ) return false;
+    const source = this.findById(access.tenantId, access.userId, observation.source_memory_id);
+    return source !== null
+      && source.scope === access.spaceId
+      && visibilityKey(source, access.userId) === access.visibilityKey
+      && canView(source.visibility, access.viewer)
+      && (access.includeSensitive === true || source.sensitive !== true);
+  }
+
   /** 内存实现无回滚语义（仅测试用）；接口契约见 storage/types.ts。 */
   transaction<T>(fn: () => T): T {
     return fn();
+  }
+
+  insertRealWorldObservation(
+    observation: EventObservation,
+    operation: RealWorldEventOperation,
+  ): EventObservation {
+    if (
+      observation.tenant_id !== operation.tenant_id
+      || observation.user_id !== operation.user_id
+      || observation.id !== operation.observation_id
+      || observation.space_id !== operation.space_id
+      || observation.visibility_key !== operation.visibility_key
+      || observation.source_memory_id !== operation.source_memory_id
+    ) {
+      throw new Error("[nemos real-world-events] observation operation namespace mismatch");
+    }
+    const idempotencyScope = `${observation.tenant_id}|${observation.user_id}|${observation.idempotency_key}`;
+    const existingId = this.realWorldObservationKeys.get(idempotencyScope);
+    const operationKey = `${operation.tenant_id}|${operation.user_id}|${operation.idempotency_key}`;
+    if (existingId) {
+      const existing = this.realWorldObservations.get(existingId)!;
+      const existingOperation = this.realWorldEventOperations.get(operationKey);
+      if (
+        canonicalJson(existing) !== canonicalJson(observation)
+        || !existingOperation
+        || canonicalJson(existingOperation) !== canonicalJson(operation)
+      ) {
+        throw new Error("[nemos real-world-events] idempotency key payload conflict");
+      }
+      return structuredClone(existing);
+    }
+    const key = `${observation.tenant_id}|${observation.user_id}|${observation.id}`;
+    if (this.realWorldObservations.has(key)) {
+      throw new Error("[nemos real-world-events] observation id conflicts with another idempotency key");
+    }
+    if (
+      this.realWorldEventOperations.has(operationKey)
+      || [...this.realWorldEventOperations.values()].some((item) => item.id === operation.id)
+    ) {
+      throw new Error("[nemos real-world-events] operation id conflicts with another idempotency key");
+    }
+    const stored = structuredClone(observation);
+    this.realWorldObservations.set(key, stored);
+    this.realWorldObservationKeys.set(idempotencyScope, key);
+    this.realWorldEventOperations.set(
+      operationKey,
+      structuredClone(operation),
+    );
+    return structuredClone(stored);
+  }
+
+  getRealWorldObservation(
+    access: RealWorldObservationAccess,
+    observationId: string,
+  ): EventObservation | null {
+    const value = this.realWorldObservations.get(
+      `${access.tenantId}|${access.userId}|${observationId}`,
+    );
+    return value && this.canAccessRealWorldObservation(value, access)
+      ? structuredClone(value)
+      : null;
+  }
+
+  listRealWorldObservations(
+    access: RealWorldObservationAccess,
+    opts: { sourceMemoryId?: string; sourceWriteEventId?: string; includeRetracted?: boolean } = {},
+  ): EventObservation[] {
+    return [...this.realWorldObservations.values()]
+      .filter((item) => this.canAccessRealWorldObservation(item, access))
+      .filter((item) => !opts.sourceMemoryId || item.source_memory_id === opts.sourceMemoryId)
+      .filter((item) => !opts.sourceWriteEventId || item.source_write_event_id === opts.sourceWriteEventId)
+      .filter((item) => opts.includeRetracted === true || item.retracted_at === null)
+      .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))
+      .map((item) => structuredClone(item));
+  }
+
+  listRealWorldEventOperations(access: RealWorldObservationAccess): RealWorldEventOperation[] {
+    return [...this.realWorldEventOperations.values()]
+      .filter((item) => {
+        const observation = this.realWorldObservations.get(
+          `${item.tenant_id}|${item.user_id}|${item.observation_id}`,
+        );
+        return observation !== undefined && this.canAccessRealWorldObservation(observation, access);
+      })
+      .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))
+      .map((item) => structuredClone(item));
+  }
+
+  retractRealWorldObservationsBySource(
+    tenantId: string,
+    userId: string,
+    sourceMemoryId: string,
+    retractedAt: string,
+    resolverVersion: string,
+  ): number {
+    let changed = 0;
+    for (const observation of this.realWorldObservations.values()) {
+      if (
+        observation.tenant_id !== tenantId
+        || observation.user_id !== userId
+        || (observation.source_memory_id !== sourceMemoryId
+          && observation.source_write_event_id !== sourceMemoryId)
+        || observation.retracted_at !== null
+      ) continue;
+      observation.retracted_at = retractedAt;
+      const operation: RealWorldEventOperation = {
+        id: `rwo-op:retract:${observation.id}`,
+        tenant_id: tenantId,
+        user_id: userId,
+        space_id: observation.space_id,
+        visibility_key: observation.visibility_key,
+        kind: "RETRACT_OBSERVATION",
+        observation_id: observation.id,
+        source_memory_id: sourceMemoryId,
+        idempotency_key: `retract:${observation.id}`,
+        resolver_version: resolverVersion,
+        created_at: retractedAt,
+      };
+      this.realWorldEventOperations.set(
+        `${tenantId}|${userId}|${operation.idempotency_key}`,
+        operation,
+      );
+      changed += 1;
+    }
+    return changed;
+  }
+
+  retractInactiveRealWorldObservations(
+    tenantId: string,
+    userId: string,
+    retractedAt: string,
+    resolverVersion: string,
+  ): number {
+    const sourceIds = new Set<string>();
+    for (const observation of this.realWorldObservations.values()) {
+      if (
+        observation.tenant_id !== tenantId
+        || observation.user_id !== userId
+        || observation.retracted_at !== null
+      ) continue;
+      const source = this.findById(tenantId, userId, observation.source_memory_id);
+      if (!source || (source.belief_state !== undefined && source.belief_state !== "active")) {
+        sourceIds.add(observation.source_memory_id);
+      }
+    }
+    let changed = 0;
+    for (const sourceId of sourceIds) {
+      changed += this.retractRealWorldObservationsBySource(
+        tenantId, userId, sourceId, retractedAt, resolverVersion,
+      );
+    }
+    return changed;
   }
 
   insert(tenantId: string, userId: string, m: Memory): Memory {
@@ -1302,5 +1480,8 @@ export class InMemoryStorage implements Storage {
     this.memDomains.clear();
     this.affinity.clear();
     this.prospectives.clear();
+    this.realWorldObservations.clear();
+    this.realWorldObservationKeys.clear();
+    this.realWorldEventOperations.clear();
   }
 }

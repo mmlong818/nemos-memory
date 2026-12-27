@@ -1,8 +1,12 @@
-# 独立真实世界事件层设计（提案，尚未实现）
+# 独立真实世界事件层设计（alpha.28：Phase A 部分实现，其余为提案）
 
-> 状态：设计提案，供评审使用。本文描述的 `RealWorldEvent`、`EventObservation`、事件表、事件 API、事件统计与事件 reader **均尚未实现**。本文不代表当前 SDK 已具备这些能力。
+> 当前实现状态：alpha.28 已实现内部 `EventObservation` / operation 类型、追加式 `real_world_*` SQLite 表、等价的内存存储，以及来源观测的 `off` / `shadow` 接线。`shadow` 在原有 archival 或 derived memory 成功提交后记录确定性、幂等的来源观测；忘记或失效的已观测来源可被逻辑撤回。观测只保存来源、命名空间、可见性分区、粗粒度时间、版本和操作元数据，不复制 memory 正文。
 >
-> 兼容性承诺：功能默认关闭；shadow 模式只旁路写入和比对，不参与旧 reader 的候选、排序、正文、`maxResults` 或 token 预算。关闭开关即可停止事件层写入和读取，无须回写或迁移现有五层记忆。
+> 尚未实现：本文后续描述的 `RealWorldEvent` 投影、revision/membership/relation 物化、事件解析与归并/拆分、完整删除闭包、worker/lease/cursor/dead-letter 行为、重放、公开事件 API、事件统计和事件 reader 仍是设计提案。当前 `mode: "read"` 只是前向兼容保留值，不开放读取能力，也不得被理解为事件层已可用于生产读取。
+>
+> 兼容性与开关：默认 `features.realWorldEvents.mode` 为 `"off"`，不写 observation/operation。显式设为 `"shadow"` 时只旁路写入独立存储，不额外请求模型；失败记录警告，不阻断旧 ingest/recall，也不参与旧 reader 的候选、排序、正文、`maxResults`、token 预算、时间答案或现有 `event_count`。关闭开关即可停止新的事件层写入，无须回写或迁移现有五层记忆。
+>
+> 配置示例：`features: { realWorldEvents: { mode: "shadow", resolverVersion: "source-shadow-v1" } }`。alpha.28 的事件表及 storage 方法属于实验性内部边界；表中已有 shadow 元数据不会因切回 `off` 自动物理删除。
 
 ## 1. 目标与边界
 

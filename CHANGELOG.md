@@ -1,8 +1,19 @@
 # Changelog
 
-## 0.7.5-alpha.27
+## 0.7.5-alpha.28
 
 This is the current local source version and has not been published. No benchmark result or performance claim is attached to it.
+
+- Added the first, storage-only phase of the independent real-world event layer: internal source-observation types, additive `real_world_*` SQLite tables, equivalent in-memory storage, and append/retraction operation records.
+- Kept the feature disabled by default. With `features.realWorldEvents.mode: "shadow"`, committed archival and derived memories create deterministic, idempotent source observations after the existing write path commits, without another model request.
+- Kept observations separate from the five memory layers. Alpha.28 observations store source IDs, namespace, visibility partition, coarse time metadata, versions, and operation history; they do not copy memory content or materialize a `RealWorldEvent`.
+- Isolated shadow failures from existing ingestion and recall. Shadow writes log a warning on failure and do not add a recall channel or change `recall()`, `search()`, `getRelevantContext()`, temporal answers, or the existing bounded `event_count`.
+- Added logical retraction for forgotten or inactive observed source memories. This is source-observation cleanup only; event projection, merge/split resolution, full deletion closure, event APIs, event statistics, workers, replay, and an event reader remain unimplemented.
+- Accepted `"read"` as a forward-compatible configuration value, but alpha.28 exposes no event reader or public event query API. Applications should use `"off"` or the explicitly experimental `"shadow"` mode.
+
+## 0.7.5-alpha.27
+
+This was a local source version and was not published. No benchmark result or performance claim is attached to it.
 
 - Added optional structured event counts for explicit English and Chinese count queries. The query plan marks `event_count_requested`, and `recall()` can return traceable groups, relevant and excluded memory IDs, and `exact`, `lower_bound`, or `ambiguous` certainty.
 - Counted same-source archival and derived evidence once when they identify the same event, kept independently timed or explicitly distinguished occurrences separate, and merged cross-source restatements only with strong subject, action, time, and identity agreement.

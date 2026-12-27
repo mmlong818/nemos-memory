@@ -17,6 +17,7 @@ import {
 } from "./types.js";
 import { nowIso } from "./utils/id.js";
 import { memoryPartitionKey, visibilityKey } from "./visibility.js";
+import type { RealWorldEventShadowObserver } from "./real-world-events.js";
 
 interface LifecycleOptions {
   autoLinking: boolean;
@@ -30,6 +31,7 @@ export class LifecycleOrchestrator {
     private readonly embedding: EmbeddingProvider | null,
     private readonly log: (level: LogLevel, msg: string, meta?: Record<string, unknown>) => void,
     private readonly options: LifecycleOptions,
+    private readonly realWorldEvents?: RealWorldEventShadowObserver,
   ) {}
 
   appendEvent(
@@ -39,7 +41,7 @@ export class LifecycleOrchestrator {
     appendMetadata: Record<string, unknown> | null = null,
   ): EventMetadata {
     archival.generation = 0;
-    return this.storage.transaction(() => {
+    const event = this.storage.transaction(() => {
       const existing = this.storage.getEventMetadata(archival.id);
       if (existing) return existing;
       const event = this.storage.ensureEventMetadata({
@@ -55,6 +57,8 @@ export class LifecycleOrchestrator {
       this.writeStage(archival.id, "append", "completed", 0, appendMetadata);
       return event;
     });
+    this.realWorldEvents?.observeCommitted(tenantId, userId, archival);
+    return event;
   }
 
   async appendStructuredMemory(tenantId: string, userId: string, memory: Memory): Promise<{ memory: Memory; hasConflict: boolean }> {
@@ -96,6 +100,8 @@ export class LifecycleOrchestrator {
     this.writeStage(memory.id, "link", "completed", memory.generation, { has_conflict: hasConflict });
     this.writeStage(memory.id, "schedule", "skipped", memory.generation, null);
     this.writeStage(memory.id, "complete", "completed", memory.generation, null);
+    this.realWorldEvents?.observeCommitted(tenantId, userId, reconciled.memory);
+    this.realWorldEvents?.retractInactive(tenantId, userId);
     return { memory: reconciled.memory, hasConflict };
   }
   recordExtraction(eventId: string, derived: Memory[]): void {
@@ -170,7 +176,15 @@ export class LifecycleOrchestrator {
     if (this.options.autoLinking) await this.linkEntities(tenantId, userId, eventId, persisted);
     const hasConflict = reconcileConflict || legacyConflict;
     this.writeStage(eventId, "link", "completed", 1, { has_conflict: hasConflict });
+    for (const memory of persisted) {
+      this.realWorldEvents?.observeCommitted(tenantId, userId, memory);
+    }
+    this.realWorldEvents?.retractInactive(tenantId, userId);
     return { persisted, hasConflict };
+  }
+
+  retractObservedSource(tenantId: string, userId: string, sourceMemoryId: string): void {
+    this.realWorldEvents?.retractSource(tenantId, userId, sourceMemoryId);
   }
   markFailure(eventId: string, stage: LifecycleStage, error: unknown): void {
     const message = error instanceof Error ? error.message : String(error);

@@ -21,6 +21,7 @@ import type {
   NemosConfig,
 } from "./types.js";
 import { UserMemory } from "./user-memory.js";
+import { RealWorldEventShadowObserver } from "./real-world-events.js";
 
 const DEFAULT_SCOPE = "global";
 const DEFAULT_TENANT = "default";
@@ -50,6 +51,7 @@ export class Nemos {
   /** v0.3：后台 worker。任何模式下都构造（队列状态查询需要）。 */
   private readonly worker: NemosWorker;
   private readonly lifecycle: LifecycleOrchestrator;
+  private readonly realWorldEvents: RealWorldEventShadowObserver;
   private readonly integrity: EmbeddingIntegrityManager;
   private readonly startupIntegrityRecovery: Promise<EmbeddingIntegrityRepairResult | null> | null;
   private readonly recallTraces = new RecallTraceStore();
@@ -78,6 +80,12 @@ export class Nemos {
     ) {
       throw new Error("[nemos] features.extractionConcurrency must be an integer between 1 and 32");
     }
+    if (
+      f?.realWorldEvents?.mode !== undefined
+      && !["off", "shadow", "read"].includes(f.realWorldEvents.mode)
+    ) {
+      throw new Error("[nemos] features.realWorldEvents.mode must be 'off', 'shadow', or 'read'");
+    }
 
     this.storage = makeStorage(config.storage);
     this.llm = makeProvider(config.llm);
@@ -97,6 +105,7 @@ export class Nemos {
         }
       });
 
+    this.realWorldEvents = new RealWorldEventShadowObserver(this.storage, this.config, this.log);
     this.lifecycle = new LifecycleOrchestrator(
       this.storage,
       this.llm,
@@ -106,6 +115,7 @@ export class Nemos {
         autoLinking: this.config.features?.autoLinking !== false,
         crossScopeLink: this.config.features?.crossScopeLink !== false,
       },
+      this.realWorldEvents,
     );
     this.integrity = new EmbeddingIntegrityManager(
       this.storage,

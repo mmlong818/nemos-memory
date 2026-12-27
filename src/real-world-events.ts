@@ -1,0 +1,141 @@
+import { createHash } from "node:crypto";
+import { canonicalJson } from "./claims.js";
+import type { Storage } from "./storage.js";
+import type {
+  EventObservation,
+  EventTime,
+  LogLevel,
+  Memory,
+  NemosConfig,
+  RealWorldEventOperation,
+  RealWorldEventMode,
+} from "./types.js";
+import { nowIso } from "./utils/id.js";
+import { visibilityKey } from "./visibility.js";
+
+export const REAL_WORLD_EVENT_SCHEMA_VERSION = 1;
+export const REAL_WORLD_EVENT_EXTRACTOR_VERSION = "0.7.5-alpha.28";
+export const DEFAULT_REAL_WORLD_EVENT_RESOLVER_VERSION = "source-shadow-v1";
+
+function digest(value: unknown): string {
+  return createHash("sha256").update(canonicalJson(value)).digest("hex");
+}
+
+function observedTime(memory: Memory): EventTime {
+  const value = memory.event_at ?? memory.valid_at ?? null;
+  return {
+    start: value,
+    end: value,
+    precision: "unknown",
+    timezone: null,
+    resolution: value === null ? "unknown" : "contextual",
+    confidence: value === null ? 0 : 0.5,
+  };
+}
+
+export function resolveRealWorldEventMode(config: NemosConfig): RealWorldEventMode {
+  return config.features?.realWorldEvents?.mode ?? "off";
+}
+
+export class RealWorldEventShadowObserver {
+  readonly mode: RealWorldEventMode;
+  private readonly resolverVersion: string;
+
+  constructor(
+    private readonly storage: Storage,
+    config: NemosConfig,
+    private readonly log: (level: LogLevel, msg: string, meta?: Record<string, unknown>) => void,
+  ) {
+    this.mode = resolveRealWorldEventMode(config);
+    this.resolverVersion = config.features?.realWorldEvents?.resolverVersion
+      ?? DEFAULT_REAL_WORLD_EVENT_RESOLVER_VERSION;
+  }
+
+  observeCommitted(tenantId: string, userId: string, memory: Memory): void {
+    if (this.mode !== "shadow") return;
+    try {
+      const sourceWriteEventId = memory.archival_ref ?? memory.id;
+      const idempotencyKey = digest({
+        tenant_id: tenantId,
+        user_id: userId,
+        source_memory_id: memory.id,
+        source_write_event_id: sourceWriteEventId,
+        extractor_version: REAL_WORLD_EVENT_EXTRACTOR_VERSION,
+      });
+      const observationId = `rwo:${idempotencyKey}`;
+      const createdAt = memory.created_at;
+      const partition = visibilityKey(memory, userId);
+      const observation: EventObservation = {
+        id: observationId,
+        tenant_id: tenantId,
+        user_id: userId,
+        space_id: memory.scope,
+        visibility_key: partition,
+        source_memory_id: memory.id,
+        source_write_event_id: sourceWriteEventId,
+        source_fragment: null,
+        direction: "supports",
+        asserted_event_type: "other",
+        asserted_time: observedTime(memory),
+        asserted_participants: [],
+        asserted_attributes: {},
+        occurrence_ordinal: null,
+        extractor: "nemos-source-shadow",
+        extractor_version: REAL_WORLD_EVENT_EXTRACTOR_VERSION,
+        source_trust_tier: memory.trust_tier ?? (memory.source.authoritative ? 2 : 1),
+        idempotency_key: idempotencyKey,
+        created_at: createdAt,
+        retracted_at: null,
+      };
+      const operation: RealWorldEventOperation = {
+        id: `rwo-op:${digest({ kind: "APPEND_OBSERVATION", observation_id: observationId })}`,
+        tenant_id: tenantId,
+        user_id: userId,
+        space_id: memory.scope,
+        visibility_key: partition,
+        kind: "APPEND_OBSERVATION",
+        observation_id: observationId,
+        source_memory_id: memory.id,
+        idempotency_key: `append:${idempotencyKey}`,
+        resolver_version: this.resolverVersion,
+        created_at: createdAt,
+      };
+      this.storage.insertRealWorldObservation(observation, operation);
+    } catch (error) {
+      this.log("warn", "[nemos real-world-events] shadow observation failed", {
+        err: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  retractSource(tenantId: string, userId: string, sourceMemoryId: string): void {
+    try {
+      this.storage.retractRealWorldObservationsBySource(
+        tenantId,
+        userId,
+        sourceMemoryId,
+        nowIso(),
+        this.resolverVersion,
+      );
+    } catch (error) {
+      this.log("warn", "[nemos real-world-events] shadow retraction failed", {
+        err: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  retractInactive(tenantId: string, userId: string): void {
+    try {
+      this.storage.retractInactiveRealWorldObservations(
+        tenantId,
+        userId,
+        nowIso(),
+        this.resolverVersion,
+      );
+    } catch (error) {
+      this.log("warn", "[nemos real-world-events] shadow reconciliation failed", {
+        err: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+}

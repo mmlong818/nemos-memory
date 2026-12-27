@@ -746,6 +746,130 @@ function applyV05Migrations(db: Database.Database): void {
       tokenize='unicode61'
     );
   `);
+
+  // Alpha 28 real-world event layer. These tables are independent from the
+  // five memory layers and are inert while the feature mode is off.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS real_world_observations (
+      id TEXT NOT NULL,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      space_id TEXT NOT NULL,
+      visibility_key TEXT NOT NULL,
+      source_memory_id TEXT NOT NULL,
+      source_write_event_id TEXT NOT NULL,
+      source_fragment_json TEXT,
+      direction TEXT NOT NULL,
+      asserted_event_type TEXT NOT NULL,
+      asserted_time_json TEXT NOT NULL,
+      asserted_participants_json TEXT NOT NULL,
+      asserted_attributes_json TEXT NOT NULL,
+      occurrence_ordinal INTEGER,
+      extractor TEXT NOT NULL,
+      extractor_version TEXT NOT NULL,
+      source_trust_tier INTEGER NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      retracted_at TEXT,
+      PRIMARY KEY (tenant_id, user_id, id),
+      UNIQUE (tenant_id, user_id, idempotency_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_rwo_partition
+      ON real_world_observations(tenant_id, user_id, space_id, visibility_key, created_at, id);
+    CREATE INDEX IF NOT EXISTS idx_rwo_source
+      ON real_world_observations(tenant_id, user_id, source_memory_id);
+    CREATE INDEX IF NOT EXISTS idx_rwo_write_event
+      ON real_world_observations(tenant_id, user_id, source_write_event_id);
+
+    CREATE TABLE IF NOT EXISTS real_world_event_operations (
+      id TEXT NOT NULL,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      space_id TEXT NOT NULL,
+      visibility_key TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      observation_id TEXT NOT NULL,
+      source_memory_id TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      resolver_version TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, id),
+      UNIQUE (tenant_id, user_id, idempotency_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_rweo_partition
+      ON real_world_event_operations(tenant_id, user_id, space_id, visibility_key, created_at, id);
+
+    CREATE TABLE IF NOT EXISTS real_world_events (
+      id TEXT NOT NULL,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      space_id TEXT NOT NULL,
+      visibility_key TEXT NOT NULL,
+      status TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      projection_json TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS real_world_event_revisions (
+      event_id TEXT NOT NULL,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      canonical_json TEXT NOT NULL,
+      revision_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, event_id, revision)
+    );
+    CREATE TABLE IF NOT EXISTS real_world_event_memberships (
+      observation_id TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      valid_from_op TEXT NOT NULL,
+      valid_to_op TEXT,
+      PRIMARY KEY (tenant_id, user_id, observation_id, valid_from_op)
+    );
+    CREATE TABLE IF NOT EXISTS real_world_event_relations (
+      id TEXT NOT NULL,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      relation_json TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY (tenant_id, user_id, id)
+    );
+    CREATE TABLE IF NOT EXISTS real_world_event_cursors (
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      space_id TEXT NOT NULL,
+      visibility_key TEXT NOT NULL,
+      resolver_version TEXT NOT NULL,
+      cursor_value TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, space_id, visibility_key, resolver_version)
+    );
+    CREATE TABLE IF NOT EXISTS real_world_event_leases (
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      space_id TEXT NOT NULL,
+      visibility_key TEXT NOT NULL,
+      resolver_version TEXT NOT NULL,
+      owner TEXT NOT NULL,
+      lease_until TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, space_id, visibility_key, resolver_version)
+    );
+    CREATE TABLE IF NOT EXISTS real_world_event_dead_letters (
+      id TEXT NOT NULL,
+      tenant_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      error_digest TEXT NOT NULL,
+      attempts INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, id)
+    );
+  `);
 }
 
 /**

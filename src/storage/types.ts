@@ -25,6 +25,8 @@ import type {
   ReflectionState,
   Prospective,
   ProspectivePrediction,
+  EventObservation,
+  RealWorldEventOperation,
   RecallTimeRange,
 } from "../types.js";
 
@@ -75,6 +77,16 @@ export interface IngestQueueRow {
 export interface StorageNamespace {
   tenantId: string;
   userId?: string;
+}
+
+/** Every real-world-event read must be bound to one authorized source partition. */
+export interface RealWorldObservationAccess {
+  tenantId: string;
+  userId: string;
+  spaceId: string;
+  visibilityKey: string;
+  viewer: MemoryViewer;
+  includeSensitive?: boolean;
 }
 
 export interface ExtractionChunkCheckpoint {
@@ -154,6 +166,34 @@ export interface Storage {
    * memory 实现无回滚语义（仅测试用），调用方不得依赖其原子性。
    */
   transaction<T>(fn: () => T): T;
+  insertRealWorldObservation(
+    observation: EventObservation,
+    operation: RealWorldEventOperation,
+  ): EventObservation;
+  getRealWorldObservation(
+    access: RealWorldObservationAccess,
+    observationId: string,
+  ): EventObservation | null;
+  listRealWorldObservations(
+    access: RealWorldObservationAccess,
+    opts?: { sourceMemoryId?: string; sourceWriteEventId?: string; includeRetracted?: boolean },
+  ): EventObservation[];
+  listRealWorldEventOperations(
+    access: RealWorldObservationAccess,
+  ): RealWorldEventOperation[];
+  retractRealWorldObservationsBySource(
+    tenantId: string,
+    userId: string,
+    sourceMemoryId: string,
+    retractedAt: string,
+    resolverVersion: string,
+  ): number;
+  retractInactiveRealWorldObservations(
+    tenantId: string,
+    userId: string,
+    retractedAt: string,
+    resolverVersion: string,
+  ): number;
   insert(tenantId: string, userId: string, memory: Memory): Memory;
   insertEmbedding(
     tenantId: string,

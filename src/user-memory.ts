@@ -908,6 +908,7 @@ export class UserMemory {
       const got = this.storage.get(this.tenantId, this.userId, layer, memoryId);
       if (got) {
         this.storage.delete(this.tenantId, this.userId, layer, memoryId);
+        this.lifecycle.retractObservedSource(this.tenantId, this.userId, memoryId);
         return;
       }
     }

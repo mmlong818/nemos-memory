@@ -13,12 +13,15 @@ import {
   canView,
   defaultVisibility,
   serializeSharedKeys,
+  visibilityKey,
   visibilitySqlClause,
 } from "../visibility.js";
+import { canonicalJson } from "../claims.js";
 import {
   LAYERS,
   type ClaimIndexEntry,
   type EventMetadata,
+  type EventObservation,
   type EmbeddingIntegrityRecord,
   type IngestStatus,
   type Layer,
@@ -30,6 +33,7 @@ import {
   type ProvenanceEdge,
   type IdentityOperation,
   type ReflectionState,
+  type RealWorldEventOperation,
   type RecallTimeRange,
   type Storyline,
   type StorylinePatch,
@@ -43,6 +47,7 @@ import type {
   SearchFilter,
   Storage,
   StorageNamespace,
+  RealWorldObservationAccess,
   StorylineQuery,
 } from "./types.js";
 import { applyMigrations, tryLoadSqliteVec } from "./schema.js";
@@ -96,6 +101,261 @@ export class SqliteStorage implements Storage {
 
   transaction<T>(fn: () => T): T {
     return this.db.transaction(fn)();
+  }
+
+  insertRealWorldObservation(
+    observation: EventObservation,
+    operation: RealWorldEventOperation,
+  ): EventObservation {
+    if (
+      observation.tenant_id !== operation.tenant_id
+      || observation.user_id !== operation.user_id
+      || observation.id !== operation.observation_id
+      || observation.space_id !== operation.space_id
+      || observation.visibility_key !== operation.visibility_key
+      || observation.source_memory_id !== operation.source_memory_id
+    ) {
+      throw new Error("[nemos real-world-events] observation operation namespace mismatch");
+    }
+    return this.transaction(() => {
+      const existingRow = this.db.prepare(`
+        SELECT * FROM real_world_observations
+        WHERE tenant_id=? AND user_id=? AND idempotency_key=?
+      `).get(observation.tenant_id, observation.user_id, observation.idempotency_key);
+      const existingOperation = this.db.prepare(`
+        SELECT * FROM real_world_event_operations
+        WHERE tenant_id=? AND user_id=? AND idempotency_key=?
+      `).get(operation.tenant_id, operation.user_id, operation.idempotency_key) as RealWorldEventOperation | undefined;
+      if (existingRow || existingOperation) {
+        if (!existingRow || !existingOperation) {
+          throw new Error("[nemos real-world-events] incomplete idempotent write");
+        }
+        const existing = this.rowToRealWorldObservation(existingRow);
+        if (
+          canonicalJson(existing) !== canonicalJson(observation)
+          || canonicalJson(existingOperation) !== canonicalJson(operation)
+        ) {
+          throw new Error("[nemos real-world-events] idempotency key payload conflict");
+        }
+        return existing;
+      }
+      const idConflict = this.db.prepare(`
+        SELECT 1 FROM real_world_observations
+        WHERE tenant_id=? AND user_id=? AND id=?
+      `).get(observation.tenant_id, observation.user_id, observation.id);
+      const operationConflict = this.db.prepare(`
+        SELECT 1 FROM real_world_event_operations
+        WHERE tenant_id=? AND user_id=? AND id=?
+      `).get(operation.tenant_id, operation.user_id, operation.id);
+      if (idConflict || operationConflict) {
+        throw new Error("[nemos real-world-events] id conflicts with another idempotency key");
+      }
+      this.db.prepare(`
+        INSERT INTO real_world_observations (
+          id, tenant_id, user_id, space_id, visibility_key, source_memory_id,
+          source_write_event_id, source_fragment_json, direction, asserted_event_type,
+          asserted_time_json, asserted_participants_json, asserted_attributes_json,
+          occurrence_ordinal, extractor, extractor_version, source_trust_tier,
+          idempotency_key, created_at, retracted_at
+        ) VALUES (
+          @id, @tenant_id, @user_id, @space_id, @visibility_key, @source_memory_id,
+          @source_write_event_id, @source_fragment_json, @direction, @asserted_event_type,
+          @asserted_time_json, @asserted_participants_json, @asserted_attributes_json,
+          @occurrence_ordinal, @extractor, @extractor_version, @source_trust_tier,
+          @idempotency_key, @created_at, @retracted_at
+        )
+      `).run({
+        ...observation,
+        source_fragment_json: observation.source_fragment === null ? null : JSON.stringify(observation.source_fragment),
+        asserted_time_json: JSON.stringify(observation.asserted_time),
+        asserted_participants_json: JSON.stringify(observation.asserted_participants),
+        asserted_attributes_json: JSON.stringify(observation.asserted_attributes),
+      });
+      this.insertRealWorldOperation(operation);
+      return observation;
+    });
+  }
+
+  getRealWorldObservation(
+    access: RealWorldObservationAccess,
+    observationId: string,
+  ): EventObservation | null {
+    const row = this.db.prepare(`
+      SELECT * FROM real_world_observations
+      WHERE tenant_id=? AND user_id=? AND space_id=? AND visibility_key=? AND id=?
+    `).get(
+      access.tenantId, access.userId, access.spaceId, access.visibilityKey, observationId,
+    );
+    if (!row) return null;
+    const observation = this.rowToRealWorldObservation(row);
+    return this.canAccessRealWorldObservation(observation, access) ? observation : null;
+  }
+
+  listRealWorldObservations(
+    access: RealWorldObservationAccess,
+    opts: { sourceMemoryId?: string; sourceWriteEventId?: string; includeRetracted?: boolean } = {},
+  ): EventObservation[] {
+    let sql = "SELECT * FROM real_world_observations WHERE tenant_id=? AND user_id=? AND space_id=? AND visibility_key=?";
+    const params: unknown[] = [
+      access.tenantId, access.userId, access.spaceId, access.visibilityKey,
+    ];
+    if (opts.sourceMemoryId) {
+      sql += " AND source_memory_id=?";
+      params.push(opts.sourceMemoryId);
+    }
+    if (opts.sourceWriteEventId) {
+      sql += " AND source_write_event_id=?";
+      params.push(opts.sourceWriteEventId);
+    }
+    if (opts.includeRetracted !== true) sql += " AND retracted_at IS NULL";
+    sql += " ORDER BY created_at, id";
+    return (this.db.prepare(sql).all(...params) as unknown[])
+      .map((row) => this.rowToRealWorldObservation(row))
+      .filter((observation) => this.canAccessRealWorldObservation(observation, access));
+  }
+
+  listRealWorldEventOperations(access: RealWorldObservationAccess): RealWorldEventOperation[] {
+    const operations = this.db.prepare(`
+      SELECT * FROM real_world_event_operations
+      WHERE tenant_id=? AND user_id=? AND space_id=? AND visibility_key=?
+      ORDER BY created_at, id
+    `).all(
+      access.tenantId, access.userId, access.spaceId, access.visibilityKey,
+    ) as RealWorldEventOperation[];
+    return operations.filter((operation) => {
+      const row = this.db.prepare(`
+        SELECT * FROM real_world_observations
+        WHERE tenant_id=? AND user_id=? AND id=?
+      `).get(operation.tenant_id, operation.user_id, operation.observation_id);
+      return row !== undefined
+        && this.canAccessRealWorldObservation(this.rowToRealWorldObservation(row), access);
+    });
+  }
+
+  retractRealWorldObservationsBySource(
+    tenantId: string,
+    userId: string,
+    sourceMemoryId: string,
+    retractedAt: string,
+    resolverVersion: string,
+  ): number {
+    return this.transaction(() => {
+      const active = (this.db.prepare(`
+        SELECT * FROM real_world_observations
+        WHERE tenant_id=? AND user_id=?
+          AND (source_memory_id=? OR source_write_event_id=?)
+          AND retracted_at IS NULL
+        ORDER BY created_at, id
+      `).all(tenantId, userId, sourceMemoryId, sourceMemoryId) as unknown[])
+        .map((row) => this.rowToRealWorldObservation(row));
+      for (const observation of active) {
+        this.db.prepare(`
+          UPDATE real_world_observations SET retracted_at=?
+          WHERE tenant_id=? AND user_id=? AND id=? AND retracted_at IS NULL
+        `).run(retractedAt, tenantId, userId, observation.id);
+        this.insertRealWorldOperation({
+          id: `rwo-op:retract:${observation.id}`,
+          tenant_id: tenantId,
+          user_id: userId,
+          space_id: observation.space_id,
+          visibility_key: observation.visibility_key,
+          kind: "RETRACT_OBSERVATION",
+          observation_id: observation.id,
+          source_memory_id: sourceMemoryId,
+          idempotency_key: `retract:${observation.id}`,
+          resolver_version: resolverVersion,
+          created_at: retractedAt,
+        });
+      }
+      return active.length;
+    });
+  }
+
+  retractInactiveRealWorldObservations(
+    tenantId: string,
+    userId: string,
+    retractedAt: string,
+    resolverVersion: string,
+  ): number {
+    const active = (this.db.prepare(`
+      SELECT * FROM real_world_observations
+      WHERE tenant_id=? AND user_id=? AND retracted_at IS NULL
+      ORDER BY created_at, id
+    `).all(tenantId, userId) as unknown[])
+      .map((row) => this.rowToRealWorldObservation(row));
+    const sourceIds = new Set<string>();
+    for (const observation of active) {
+      const source = this.findById(tenantId, userId, observation.source_memory_id);
+      if (!source || (source.belief_state !== undefined && source.belief_state !== "active")) {
+        sourceIds.add(observation.source_memory_id);
+      }
+    }
+    let changed = 0;
+    for (const sourceId of sourceIds) {
+      changed += this.retractRealWorldObservationsBySource(
+        tenantId, userId, sourceId, retractedAt, resolverVersion,
+      );
+    }
+    return changed;
+  }
+
+  private insertRealWorldOperation(operation: RealWorldEventOperation): void {
+    this.db.prepare(`
+      INSERT OR IGNORE INTO real_world_event_operations (
+        id, tenant_id, user_id, space_id, visibility_key, kind, observation_id,
+        source_memory_id, idempotency_key, resolver_version, created_at
+      ) VALUES (
+        @id, @tenant_id, @user_id, @space_id, @visibility_key, @kind, @observation_id,
+        @source_memory_id, @idempotency_key, @resolver_version, @created_at
+      )
+    `).run(operation);
+  }
+
+  private rowToRealWorldObservation(row: unknown): EventObservation {
+    const value = row as Record<string, unknown>;
+    return {
+      id: value.id as string,
+      tenant_id: value.tenant_id as string,
+      user_id: value.user_id as string,
+      space_id: value.space_id as string,
+      visibility_key: value.visibility_key as string,
+      source_memory_id: value.source_memory_id as string,
+      source_write_event_id: value.source_write_event_id as string,
+      source_fragment: value.source_fragment_json
+        ? JSON.parse(value.source_fragment_json as string) as EventObservation["source_fragment"]
+        : null,
+      direction: value.direction as EventObservation["direction"],
+      asserted_event_type: value.asserted_event_type as string,
+      asserted_time: JSON.parse(value.asserted_time_json as string) as EventObservation["asserted_time"],
+      asserted_participants: JSON.parse(value.asserted_participants_json as string) as EventObservation["asserted_participants"],
+      asserted_attributes: JSON.parse(value.asserted_attributes_json as string) as EventObservation["asserted_attributes"],
+      occurrence_ordinal: value.occurrence_ordinal as number | null,
+      extractor: value.extractor as string,
+      extractor_version: value.extractor_version as string,
+      source_trust_tier: value.source_trust_tier as number,
+      idempotency_key: value.idempotency_key as string,
+      created_at: value.created_at as string,
+      retracted_at: value.retracted_at as string | null,
+    };
+  }
+
+  private canAccessRealWorldObservation(
+    observation: EventObservation,
+    access: RealWorldObservationAccess,
+  ): boolean {
+    if (
+      observation.tenant_id !== access.tenantId
+      || observation.user_id !== access.userId
+      || observation.space_id !== access.spaceId
+      || observation.visibility_key !== access.visibilityKey
+      || access.viewer.userId !== access.userId
+    ) return false;
+    const source = this.findById(access.tenantId, access.userId, observation.source_memory_id);
+    return source !== null
+      && source.scope === access.spaceId
+      && visibilityKey(source, access.userId) === access.visibilityKey
+      && canView(source.visibility, access.viewer)
+      && (access.includeSensitive === true || source.sensitive !== true);
   }
 
   insert(tenantId: string, userId: string, m: Memory): Memory {

@@ -5,6 +5,7 @@
 
 export type {
   Storage,
+  RealWorldObservationAccess,
   ArchivalIntegrityCandidate,
   EmbeddingMetadata,
   IngestQueueRow,

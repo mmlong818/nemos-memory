@@ -8,9 +8,29 @@ Nemos Memory is built for AI assistants, agents, companion applications, and per
 
 It ships as an embedded TypeScript SDK backed by local SQLite. Applications can integrate it without deploying a separate vector database or memory server.
 
-> Current local source version: `0.7.5-alpha.27`; it has not been published. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Alpha.27 adds bounded structured counts for explicit English and Chinese event-count queries: source and derived evidence for one event are not counted twice, while independent occurrences remain separate. Incomplete retrieval returns a lower bound; conflicting time or unresolved event identity returns ambiguity and an available range instead of a forced exact value. Alpha.26 fact-state and temporal interpretation and alpha.25 archival-vector integrity checks and bounded repair remain available. The package remains `private`.
+> Current local source version: `0.7.5-alpha.28`; it has not been published. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Alpha.28 implements the first storage-only phase of an independent real-world event layer. It is off by default. Explicit `shadow` mode records idempotent source observations and append/retraction operations for committed archival and derived memories after the existing write succeeds, without another model request. It does not materialize real-world events, expose an event reader/query/statistics API, or change existing recall, temporal answers, or alpha.27 bounded `event_count`. The package remains `private`.
 
 `features.extractionConcurrency` defaults to `3` for long-content chunk extraction. A custom model function must support concurrent calls; if it uses shared mutable state internally, set `extractionConcurrency` to `1` to restore serial extraction.
+
+### Real-world event shadow (experimental)
+
+The default is equivalent to `features.realWorldEvents.mode: "off"`: the SDK writes no event observations, and the existing five memory layers and reader behavior remain unchanged. To inspect source observations out of band, enable shadow explicitly:
+
+```typescript
+const nemos = new Nemos({
+  // Existing storage, llm, and embedding configuration stays unchanged.
+  features: {
+    realWorldEvents: {
+      mode: "shadow",
+      resolverVersion: "source-shadow-v1",
+    },
+  },
+});
+```
+
+Shadow observations live in `real_world_*` storage separate from the five memory layers. Current records contain tenant/user, scope, visibility partition, source memory/write-event IDs, coarse time, versions, and operation metadata. They do not copy memory content and do not mean that a real-world event has been confirmed or resolved. A shadow write failure only logs a warning and should not fail the existing ingest/recall path. Observed sources that are forgotten or later become inactive are logically retracted.
+
+Alpha.28 does not yet implement `RealWorldEvent` projections, event merge/split resolution, complete deletion propagation, an event worker, replay, public event APIs, event statistics, or an event reader. `mode: "read"` is accepted only as a forward-compatible reserved value and currently exposes no read capability. Applications should stay on the default `off`, or use `shadow` only while accepting that these internal tables and storage interfaces remain experimental and may change.
 
 ## Why Nemos Memory
 
@@ -58,7 +78,7 @@ A new fact value does not erase the old record. Nemos Memory retains history and
 
 ## Formal evaluation
 
-`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current local `0.7.5-alpha.27` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
+`0.7.5-alpha.17` completed a full 500-question, five-product LongMemEval comparison under identical conditions. Every system completed all 500 questions with zero generation or judge errors. Nemos Memory ranked first with **89.8%** overall accuracy. This result belongs to the historical alpha.17 evaluation run. The current local `0.7.5-alpha.28` source has not been rerun under the same paid protocol, so the earlier score must not be relabeled as a current-source result.
 
 | Product | Overall accuracy | Six-task macro average | Abstention accuracy | End-to-end P50 |
 |---|---:|---:|---:|---:|

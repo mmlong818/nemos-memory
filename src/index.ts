@@ -10,7 +10,7 @@
 
 // 重新导出公共类型（调用方 IDE intellisense 友好）
 export * from "./types.js";
-export type { Storage } from "./storage.js";
+export type { Storage, RealWorldObservationAccess } from "./storage.js";
 export { SqliteStorage, InMemoryStorage } from "./storage.js";
 
 // 公开类

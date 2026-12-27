@@ -1144,6 +1144,12 @@ export interface NemosConfig {
   /** 默认 'default'（spec day-1 多租户字段，自托管单租户用此） */
   tenantId?: string;
   features?: {
+    /**
+     * Independent real-world event layer. Defaults to off.
+     * Alpha 28 only implements source observations in shadow mode; it does not
+     * create event projections or alter any existing reader.
+     */
+    realWorldEvents?: RealWorldEventsConfig;
     /** 默认 true：双 pass + 校验抗 LLM 非确定性 */
     doubleCheck?: boolean;
     /** 默认 true：ingest 自动跑 analyzer */
@@ -1254,6 +1260,124 @@ export interface NemosConfig {
   /** v0.3：worker 配置；不传 = 默认 long-running 模式。 */
   worker?: WorkerConfig;
   logger?: (level: LogLevel, msg: string, meta?: Record<string, unknown>) => void;
+}
+
+export type RealWorldEventMode = "off" | "shadow" | "read";
+
+export interface RealWorldEventsConfig {
+  /** Defaults to off. Alpha 28 accepts read for forward compatibility but does not expose a reader. */
+  mode?: RealWorldEventMode;
+  vocabularyVersion?: number;
+  resolverVersion?: string;
+  maxAttempts?: number;
+  leaseMs?: number;
+}
+
+export type EventStatus =
+  | "candidate"
+  | "confirmed"
+  | "disputed"
+  | "cancelled"
+  | "retracted"
+  | "superseded"
+  | "deleted";
+
+export type ObservationDirection = "supports" | "contradicts" | "updates" | "retracts";
+export type TimePrecision =
+  | "instant"
+  | "minute"
+  | "hour"
+  | "day"
+  | "week"
+  | "month"
+  | "quarter"
+  | "year"
+  | "unknown";
+
+export interface EventTime {
+  start: string | null;
+  end: string | null;
+  precision: TimePrecision;
+  timezone: string | null;
+  original_text?: string;
+  resolution: "explicit" | "contextual" | "inferred" | "unknown";
+  confidence: number;
+}
+
+export interface EventParticipant {
+  entity_id: string;
+  role: string;
+  resolution: "resolved" | "provisional" | "ambiguous";
+}
+
+export interface RealWorldEvent {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  space_id: string;
+  visibility_key: string;
+  event_type: string;
+  status: EventStatus;
+  time: EventTime;
+  location_entity_id: string | null;
+  participants: EventParticipant[];
+  attributes: Record<string, unknown>;
+  confidence: number;
+  revision: number;
+  event_seq_min: number;
+  event_seq_max: number;
+  schema_version: number;
+  vocabulary_version: number;
+  resolver_version: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/**
+ * Immutable evidence about a possible event. Alpha 28 source observations use
+ * event type `other` and empty asserted details; they are not promoted into a
+ * RealWorldEvent projection.
+ */
+export interface EventObservation {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  space_id: string;
+  visibility_key: string;
+  source_memory_id: string;
+  source_write_event_id: string;
+  source_fragment: { start: number; end: number } | null;
+  direction: ObservationDirection;
+  asserted_event_type: string;
+  asserted_time: EventTime;
+  asserted_participants: EventParticipant[];
+  asserted_attributes: Record<string, unknown>;
+  occurrence_ordinal: number | null;
+  extractor: string;
+  extractor_version: string;
+  source_trust_tier: number;
+  idempotency_key: string;
+  created_at: string;
+  retracted_at: string | null;
+}
+
+export type RealWorldEventOperationKind =
+  | "APPEND_OBSERVATION"
+  | "RETRACT_OBSERVATION"
+  | "DELETE_SOURCE";
+
+export interface RealWorldEventOperation {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  space_id: string;
+  visibility_key: string;
+  kind: RealWorldEventOperationKind;
+  observation_id: string;
+  source_memory_id: string;
+  idempotency_key: string;
+  resolver_version: string;
+  created_at: string;
 }
 
 export const LIFECYCLE_ALGORITHM_VERSION = "0.7.1-alpha.1";
