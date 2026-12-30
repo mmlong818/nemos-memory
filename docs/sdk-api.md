@@ -165,6 +165,24 @@ SQLite 的中文无向量回退在当前 tenant/user 范围内扫描文本。为
 
 全量 `export()` 一次性物化用户的全部记录，内存占用随记录量增长。本轮最终基准未重跑。
 
+## 陈述审计
+
+在 `features.realWorldEvents.mode: "shadow"` 下，`semanticStatements.mode` 可设为 `"local"` 或 `"llm"`，默认 `"off"`。`local` 同步运行且不调用模型；`llm` 在原文提交后由后台队列处理，不等待提议或复核就返回写入结果。`timeoutMs` 只控制提议，默认 1500 ms、最多 5000 ms；`reviewTimeoutMs` 单独控制复核，默认 15000 ms、最多 30000 ms。
+
+```ts
+const audit = nemos.realWorldEventShadow();
+await audit.flushStatementReviews();
+const rows = audit.listStatementAnalyses(access, { sourceId: archivalId });
+```
+
+`access` 应由可信应用填充，包含当前调用者授权的租户、用户、scope、可见性分区和 viewer。`processingStatus` 区分 `pending`、`completed` 和 `failed`；失败时读取 `errorCode`，语义判断读取 `stage`。`verified` 仅表示有语义支持，不代表确认事实：`mayModifyMemory` 始终为 `false`。引文范围是不可变原文中的 UTF-16 半开区间，撤销后不再返回对应证据。审计不参与召回。
+
+每个租户同时最多处理 2 个任务，每个 provider 策略最多保留 128 个未完成任务；超出时原文仍提交，审计记录 `queue_full`。`flushStatementReviews()` 只等待当前实例有权处理的策略队列。
+
+内置 provider 按实际提供商、模型和凭据派生稳定指纹；数据库不保存凭据明文。自定义 provider 不以 `name` 作为路由依据：不设 `semanticStatements.providerPolicyId` 时，只有创建任务的 SDK 实例可以执行，正常关闭时未完成任务标为失效。需要在同策略实例之间续跑时，设置相同的稳定 `providerPolicyId`，例如 `"eval-replay-v1"`。由应用保证这个 ID 只对应同一个端点、模型、账户、外发权限和配置；换路由或凭据时用不同 ID。该字段不是凭据，不要填 API Key。内置 provider 也可用这个字段进一步隔离策略。
+
+SQLite 只有在匹配策略运行时才能续跑；已过期的租约可以接管，实例如果空闲且已停止轮询，需要显式 flush 或重开。没有稳定策略 ID 的 custom 实例崩溃后不可接管。旧版无策略标识的任务只标为失效，不迁移到任何 provider。崩溃时已发送的请求可能由同策略重试，但同一来源和分析版本只保留一条结果。内存存储在关闭后不保留任务。
+
 ## 关闭
 
 ```typescript

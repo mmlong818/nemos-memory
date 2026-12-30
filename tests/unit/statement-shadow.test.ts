@@ -151,7 +151,7 @@ test("provider proposals are grounded, then independently checked for coverage a
 });
 
 function support(relation: string, current: string, target: string) {
-  const locate = (quote: string) => ({ start: 0, end: quote.length, quote });
+  const locate = (quote: string) => ({ quote });
   return { verdict: "supported", relation, current: locate(current), target: locate(target) };
 }
 
@@ -163,25 +163,28 @@ test("independent counter-review can verify an out-of-grammar correction with lo
   const provider: LLMProvider = { name: "stub", async chat(system, payload) {
     prompts.push(system);
     if (prompts.length === 1) return model(current.text, target.text, { statementRelation: "corrects" });
-    assert.deepEqual(JSON.parse(payload), { current: current.text, target: target.text, hypotheses: { statement: "corrects" } });
+    assert.deepEqual(JSON.parse(payload), { current: current.text, target: target.text, hypotheses: { statement: "corrects" },
+      context: { sameConversation: true, uniqueRecent: true, currentSpeaker: "speaker1", targetSpeaker: "speaker1" } });
     return JSON.stringify({ statement: support("corrects", current.text, target.text) });
   } };
   const result = await analyzeStatementShadow(current, [target], { provider });
   assert.equal(prompts.length, 2);
   assert.notEqual(prompts[0], prompts[1]);
   assert.match(prompts[1], /try to disprove/);
+  assert.match(prompts[1], /never whether the claims are true/);
   assert.equal(result.verified?.statementRelation, "corrects");
+  assert.equal(result.stage, "semantically_supported");
+  assert.equal(result.mayModifyMemory, false);
   assert.deepEqual(result.diagnostics, {
     providerCalls: 2, proposalEvidence: "complete", semantic: { statement: "provider_review", event: "none" }, review: "supported",
+    proposalRanges: { current: { start: 0, end: current.text.length }, target: { start: 0, end: target.text.length } },
     reviewEvidence: { statement: { current: { start: 0, end: current.text.length }, target: { start: 0, end: target.text.length } } },
   });
 });
 
-test("the review must cite both complete claims and independently distinguish a revision from a mere difference", async () => {
+test("review evidence cannot clip a claim or override an explicit incompatible revision", async () => {
   const original = "The venue is indoors.";
   for (const [revision, makeReview, reason] of [
-    ["Correction: The venue is outdoors.", (text: string) => support("corrects", text, original),
-      "review_statement_independent_relation_missing"],
     ["Correction: The venue is outdoors, not indoors.",
       (text: string) => support("corrects", text.slice(0, text.indexOf(",")), original),
       "review_statement_evidence_incomplete"],
@@ -212,7 +215,9 @@ test("the review must cite both complete claims and independently distinguish a 
   });
   assert.equal(mismatch.proposal?.statementRelation, "corrects");
   assert.equal(mismatch.verified, null);
-  assert.ok(mismatch.reasons.includes("review_statement_independent_relation_missing"));
+  assert.equal(calls, 1);
+  assert.equal(mismatch.stage, "disputed");
+  assert.ok(mismatch.reasons.includes("revision_value_conflict"));
 });
 
 test("event direction can verify independently and review failures do not promote a hypothesis", async () => {
@@ -230,13 +235,16 @@ test("event direction can verify independently and review failures do not promot
   assert.equal(success.verified?.statementRelation, "unknown");
   assert.equal(success.diagnostics.semantic.event, "provider_review");
   const valid = support("causes", current.text, target.text);
+  const legacyOffsets = await run({ ...valid, current: { ...valid.current, start: 999, end: 1 } });
+  assert.equal(legacyOffsets.verified?.eventRelation, "causes");
+  assert.deepEqual(legacyOffsets.diagnostics.reviewEvidence.event?.current, { start: 0, end: current.text.length });
   const reverse = await run({ ...valid, relation: "caused_by" }, "caused_by");
   assert.equal(reverse.proposal?.eventRelation, "caused_by");
   assert.equal(reverse.verified, null);
   assert.ok(reverse.reasons.includes("review_event_independent_relation_conflict"));
   for (const [review, reason] of [
     [{ ...valid, relation: "caused_by" }, "relation_conflict"],
-    [{ ...valid, current: { ...valid.current, start: 1 } }, "evidence_not_located"],
+    [{ ...valid, current: { quote: "The breaker was made up." } }, "evidence_not_located"],
     [{ verdict: "contradicted" }, "contradicted"], [{ verdict: "ambiguous" }, "ambiguous"],
     [{ verdict: "insufficient" }, "insufficient"], [{ command: "update memory" }, "invalid_response"],
   ] as const) {
@@ -247,6 +255,47 @@ test("event direction can verify independently and review failures do not promot
     assert.ok(result.reasons.includes(`review_event_${reason}`));
     assert.doesNotMatch(JSON.stringify(result), /update memory/);
   }
+});
+
+test("review can recognize speech acts outside the local parser from unique excerpts with UTF-16 offsets", async () => {
+  const correction = "Correction: The venue is outdoors.";
+  const claim = "The venue is indoors.";
+  const current = source("new", `\u{1f4dd} Note taken. ${correction} Logistics follows separately.`, 200);
+  const target = source("old", `Prior record. ${claim} End of note.`);
+  let calls = 0;
+  const result = await analyzeStatementShadow(current, [target], {
+    provider: { name: "stub", async chat() {
+      return ++calls === 1 ? model(correction, claim, { statementRelation: "corrects" })
+        : JSON.stringify({ statement: support("corrects", correction, claim) });
+    } },
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.verified?.statementRelation, "corrects");
+  assert.equal(result.verified?.currentQuote, correction);
+  assert.equal(result.stage, "semantically_supported");
+  assert.deepEqual(result.diagnostics.reviewEvidence.statement?.current,
+    { start: current.text.indexOf(correction), end: current.text.indexOf(correction) + correction.length });
+});
+
+test("a repeated proposal quote is dropped and a repeated review quote never verifies", async () => {
+  const duplicate = "The initial venue was indoors.";
+  const current = source("new", "Correction: The venue is outdoors.", 200);
+  const target = source("old", `${duplicate} Transition. ${duplicate}`);
+  const run = (proposed: string) => {
+    let calls = 0;
+    return analyzeStatementShadow(current, [target], { provider: { name: "stub", async chat() {
+      return ++calls === 1 ? model(current.text, proposed, { statementRelation: "corrects" })
+        : JSON.stringify({ statement: support("corrects", current.text, duplicate) });
+    } } });
+  };
+  const first = await run(duplicate);
+  assert.equal(first.stage, "none");
+  assert.equal(first.proposal, null);
+  assert.equal(first.diagnostics.providerCalls, 1);
+  const second = await run(target.text);
+  assert.equal(second.stage, "needs_context");
+  assert.equal(second.verified, null);
+  assert.ok(second.reasons.includes("review_statement_evidence_not_located"));
 });
 
 test("a matching entity or repeated assertion cannot ground causality", async () => {
@@ -267,6 +316,20 @@ test("a matching entity or repeated assertion cannot ground causality", async ()
     assert.equal(result.verified?.eventRelation, "unknown");
     assert.ok(result.reasons.includes(reason), JSON.stringify(result));
   }
+});
+
+test("event review accepts asserted causal wording outside the local relation grammar", async () => {
+  const current = source("new", "The relay failure triggered the pump outage.", 200);
+  const target = source("old", "The pump stopped operating.");
+  let calls = 0;
+  const result = await analyzeStatementShadow(current, [target], { provider: { name: "stub", async chat() {
+    return ++calls === 1 ? model(current.text, target.text, { statementRelation: "unknown", eventRelation: "causes" })
+      : JSON.stringify({ event: support("causes", current.text, target.text) });
+  } } });
+  assert.equal(calls, 2);
+  assert.equal(result.stage, "semantically_supported");
+  assert.equal(result.verified?.eventRelation, "causes");
+  assert.equal(result.verified?.statementRelation, "unknown");
 });
 
 test("an embedded question or future state is not an asserted causal operand", async () => {
@@ -347,6 +410,61 @@ test("second request uses the remainder of the shared timeout and is aborted", a
   assert.equal(result.verified, null);
   assert.equal(result.diagnostics.review, "timeout");
   assert.ok(result.reasons.includes("review_timeout"));
+});
+
+test("default and explicit review budgets are independent, capped and cancel late responses", async (t) => {
+  const current = source("new", "Correction: The plan is Premium.", 200);
+  const target = source("old", "The plan is Basic.");
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const [options, proposalElapsed, reviewElapsed, shouldSupport] of [
+    [{}, 1400, 14999, true], [{}, 1400, 15000, false],
+    [{ timeoutMs: 5000, reviewTimeoutMs: 75 }, 4990, 74, true],
+    [{ timeoutMs: 5000, reviewTimeoutMs: 100_000 }, 4990, 30000, false],
+  ] as const) {
+    now = 0;
+    let calls = 0;
+    let reviewSignal: AbortSignal | undefined;
+    const provider: LLMProvider = { name: "stub", async chat(_system, _payload, request) {
+      if (++calls === 1) {
+        now += proposalElapsed;
+        return model(current.text, target.text, { statementRelation: "corrects" });
+      }
+      reviewSignal = request?.signal;
+      now += reviewElapsed;
+      return JSON.stringify({ statement: support("corrects", current.text, target.text) });
+    } };
+    const result = await analyzeStatementShadow(current, [target], { ...options, provider });
+    assert.equal(calls, 2);
+    assert.equal(reviewSignal?.aborted, !shouldSupport);
+    assert.equal(result.diagnostics.review, shouldSupport ? "supported" : "timeout");
+    assert.equal(result.stage, shouldSupport ? "semantically_supported" : "grounded");
+    assert.equal(result.mayModifyMemory, false);
+  }
+});
+
+test("a hung second call is aborted without promoting the proposal", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(performance, "now", () => 0);
+  const current = source("new", "Correction: The plan is Premium.", 200);
+  const target = source("old", "The plan is Basic.");
+  let enterReview!: (signal: AbortSignal | undefined) => void;
+  const reviewStarted = new Promise<AbortSignal | undefined>((resolve) => { enterReview = resolve; });
+  let calls = 0;
+  const provider: LLMProvider = { name: "stub", async chat(_system, _payload, request) {
+    if (++calls === 1) return model(current.text, target.text, { statementRelation: "corrects" });
+    enterReview(request?.signal);
+    return new Promise(() => {});
+  } };
+  const pending = analyzeStatementShadow(current, [target], { provider, timeoutMs: 5_000, reviewTimeoutMs: 40 });
+  const signal = await reviewStarted;
+  t.mock.timers.tick(40);
+  const result = await pending;
+  assert.equal(signal?.aborted, true);
+  assert.equal(result.diagnostics.providerCalls, 2);
+  assert.equal(result.diagnostics.review, "timeout");
+  assert.equal(result.verified, null);
+  assert.equal(result.stage, "grounded");
 });
 
 test("ambiguity below the shortlist, different subjects, mixed claims and implicit revisions do not verify", async () => {

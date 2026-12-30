@@ -4,6 +4,7 @@ import type { Storage } from "./storage.js";
 import type {
   EventObservation,
   EventIdentityAssessment,
+  EventMetadata,
   EventTime,
   LLMProvider,
   LogLevel,
@@ -43,6 +44,7 @@ import {
 import { nowIso } from "./utils/id.js";
 import { visibilityKey } from "./visibility.js";
 import { observeStatementShadow } from "./statement-shadow-audit.js";
+import { resolveStatementReviewPolicy, StatementReviewWorker } from "./statement-review-worker.js";
 
 export const REAL_WORLD_EVENT_SCHEMA_VERSION = 1;
 export const REAL_WORLD_EVENT_EXTRACTOR_VERSION = "0.7.5-alpha.28";
@@ -80,6 +82,7 @@ export class RealWorldEventShadowObserver {
   private readonly resolverVersion: string;
   private readonly audit: RealWorldEventShadowAudit;
   private readonly config: NemosConfig;
+  private readonly statementWorker?: StatementReviewWorker;
 
   constructor(
     private readonly storage: Storage,
@@ -91,9 +94,16 @@ export class RealWorldEventShadowObserver {
     this.mode = resolveRealWorldEventMode(config);
     this.resolverVersion = config.features?.realWorldEvents?.resolverVersion
       ?? DEFAULT_REAL_WORLD_EVENT_RESOLVER_VERSION;
-    const statementMode = config.features?.realWorldEvents?.semanticStatements?.mode;
+    const statements = config.features?.realWorldEvents?.semanticStatements;
+    const statementMode = statements?.mode;
+    if (this.mode === "shadow" && statements?.mode === "llm") {
+      const policy = resolveStatementReviewPolicy(config.llm, llm.modelId, statements.providerPolicyId);
+      this.statementWorker = new StatementReviewWorker(storage, config.tenantId || "default", statements, llm, policy,
+        (message) => this.warnShadow(message));
+      this.statementWorker.wake();
+    }
     this.audit = new RealWorldEventShadowAudit(storage, this.resolverVersion,
-      statementMode === "local" || statementMode === "llm");
+      statementMode === "local" || statementMode === "llm", () => this.statementWorker?.flush() ?? Promise.resolve());
   }
 
   auditSurface(): RealWorldEventShadowAudit {
@@ -111,10 +121,24 @@ export class RealWorldEventShadowObserver {
     }
   }
 
+  /** Called inside archival append. The storage savepoint keeps job failures out of the source transaction. */
+  reserveStatementReview(tenantId: string, userId: string, memory: Memory, event: EventMetadata): void {
+    try {
+      this.statementWorker?.reserve(tenantId, userId, memory, event);
+    } catch {
+      this.warnShadow("[nemos statement-shadow] queue reservation failed");
+    }
+  }
+
+  stopStatementReviews(): Promise<void> | undefined {
+    return this.statementWorker?.stop();
+  }
+
   async observeCommitted(tenantId: string, userId: string, memory: Memory): Promise<void> {
     if (this.mode !== "shadow") return;
     const statements = this.config.features?.realWorldEvents?.semanticStatements;
-    if (memory.layer === "archival" && statements && statements.mode !== "off") {
+    if (memory.layer === "archival" && statements?.mode === "llm") this.statementWorker?.wake();
+    if (memory.layer === "archival" && statements?.mode === "local") {
       try {
         await observeStatementShadow(this.storage, trustedAccessForMemory(tenantId, userId, memory),
           memory, statements, this.llm);

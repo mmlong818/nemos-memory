@@ -54,6 +54,7 @@ import type {
   IdentityMemoryStateChangeInput,
   IngestQueueRow,
   PriorStatementSource,
+  StatementReviewClaim,
   SearchFilter,
   Storage,
   StorageNamespace,
@@ -90,6 +91,7 @@ import type { ProspectivePatch } from "./types.js";
 import { memorySearchTokens } from "../memory-text.js";
 import { parseMemoryTimestamp } from "../memory-time.js";
 import type { StatementAnalysisFilter, StoredStatementAnalysis } from "../statement-shadow-audit.js";
+import { STATEMENT_SHADOW_VERSION } from "../statement-shadow-audit.js";
 
 function realWorldReadLimit(value: number | undefined): number {
   return Math.max(1, Math.min(500, Number.isInteger(value) ? value! : 200));
@@ -163,6 +165,92 @@ export class SqliteStorage implements Storage {
       record.visibilityKey, record.conversationId, record.eventSeq, canonicalJson(record));
   }
 
+  enqueueStatementReview(record: StoredStatementAnalysis, policyKey: string, maxPending: number): boolean {
+    const { tenantId, userId, sourceId, version } = record;
+    return this.transaction(() => {
+      if (this.hasStatementAnalysis(tenantId, userId, sourceId, version)) return false;
+      const full = Boolean(this.db.prepare(`
+        SELECT 1 FROM nemos_statement_review_jobs_v2 WHERE tenant_id=? AND version=? AND policy_key=? LIMIT 1 OFFSET ?
+      `).get(tenantId, version, policyKey, maxPending - 1));
+      if (full) {
+        this.insertStatementAnalysis({ ...record, processingStatus: "failed", errorCode: "queue_full", reasons: ["queue_full"] });
+        return false;
+      }
+      this.insertStatementAnalysis(record);
+      this.db.prepare(`
+        INSERT INTO nemos_statement_review_jobs_v2 (tenant_id, user_id, source_id, version, policy_key)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(tenantId, userId, sourceId, version, policyKey);
+      return true;
+    });
+  }
+
+  claimStatementReview(
+    tenantId: string, version: string, policyKey: string, owner: string, now: number, leaseUntil: number, concurrency: number,
+  ): StatementReviewClaim | null {
+    return this.db.transaction(() => {
+      const row = this.db.prepare(`
+        SELECT queue_id, user_id, source_id FROM nemos_statement_review_jobs_v2
+        WHERE tenant_id=? AND version=? AND policy_key=? AND (lease_until IS NULL OR lease_until<=?)
+          AND NOT EXISTS (
+            SELECT 1 FROM nemos_statement_review_jobs_v2
+            WHERE tenant_id=? AND version=? AND lease_until>? LIMIT 1 OFFSET ?
+          )
+        ORDER BY queue_id LIMIT 1
+      `).get(tenantId, version, policyKey, now, tenantId, version, now, concurrency - 1) as
+        { queue_id: number; user_id: string; source_id: string } | undefined;
+      if (!row) return null;
+      this.db.prepare("UPDATE nemos_statement_review_jobs_v2 SET owner=?, lease_until=? WHERE queue_id=?")
+        .run(owner, leaseUntil, row.queue_id);
+      return { tenantId, version, policyKey, userId: row.user_id, sourceId: row.source_id, owner };
+    }).immediate();
+  }
+
+  hasPendingStatementReviews(tenantId: string, version: string, policyKey: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM nemos_statement_review_jobs_v2 WHERE tenant_id=? AND version=? AND policy_key=? LIMIT 1
+    `).get(tenantId, version, policyKey));
+  }
+
+  abandonStatementReviews(tenantId: string, version: string, policyKey: string): void {
+    this.db.transaction(() => {
+      this.db.prepare(`
+        UPDATE nemos_statement_analyses AS a SET analysis_json = json_set(analysis_json,
+          '$.processingStatus', 'failed', '$.errorCode', 'worker_error',
+          '$.invalidatedReason', 'statement_provider_instance_closed', '$.reasons', json_array('statement_provider_instance_closed'))
+        WHERE EXISTS (
+          SELECT 1 FROM nemos_statement_review_jobs_v2 q WHERE q.tenant_id=? AND q.version=? AND q.policy_key=?
+            AND q.tenant_id=a.tenant_id AND q.user_id=a.user_id AND q.source_id=a.source_id AND q.version=a.version
+        )
+      `).run(tenantId, version, policyKey);
+      this.db.prepare("DELETE FROM nemos_statement_review_jobs_v2 WHERE tenant_id=? AND version=? AND policy_key=?")
+        .run(tenantId, version, policyKey);
+    }).immediate();
+  }
+
+  settleStatementReview(claim: StatementReviewClaim, patch: Parameters<Storage["settleStatementReview"]>[1]): boolean {
+    const { tenantId, userId, sourceId, version, policyKey, owner } = claim;
+    return this.db.transaction(() => {
+      const row = this.db.prepare(`
+        SELECT q.queue_id, a.analysis_json FROM nemos_statement_review_jobs_v2 q
+        JOIN nemos_statement_analyses a USING (tenant_id, user_id, source_id, version)
+        WHERE q.tenant_id=? AND q.user_id=? AND q.source_id=? AND q.version=? AND q.policy_key=? AND q.owner=?
+      `).get(tenantId, userId, sourceId, version, policyKey, owner) as { queue_id: number; analysis_json: string } | undefined;
+      if (!row) return false;
+      if (!patch) {
+        this.db.prepare("UPDATE nemos_statement_review_jobs_v2 SET owner=NULL, lease_until=NULL WHERE queue_id=?")
+          .run(row.queue_id);
+      } else {
+        const record = { ...JSON.parse(row.analysis_json) as StoredStatementAnalysis, ...patch };
+        this.db.prepare(`
+          UPDATE nemos_statement_analyses SET analysis_json=? WHERE tenant_id=? AND user_id=? AND source_id=? AND version=?
+        `).run(canonicalJson(record), tenantId, userId, sourceId, version);
+        this.db.prepare("DELETE FROM nemos_statement_review_jobs_v2 WHERE queue_id=?").run(row.queue_id);
+      }
+      return true;
+    }).immediate();
+  }
+
   listStatementAnalysisRecords(
     access: RealWorldObservationAccess, filter: StatementAnalysisFilter, limit: number,
   ): StoredStatementAnalysis[] {
@@ -178,8 +266,9 @@ export class SqliteStorage implements Storage {
     }
     const rows = this.db.prepare(`
       SELECT analysis_json FROM nemos_statement_analyses WHERE ${where.join(" AND ")}
-      ORDER BY event_seq DESC, version ASC LIMIT ?
-    `).all(...params, limit) as Array<{ analysis_json: string }>;
+      ORDER BY event_seq DESC, (version=?) DESC,
+        CAST(substr(version, instr(version, '-alpha.') + 7) AS INTEGER) DESC, version DESC LIMIT ?
+    `).all(...params, STATEMENT_SHADOW_VERSION, limit) as Array<{ analysis_json: string }>;
     return rows.map((row) => JSON.parse(row.analysis_json) as StoredStatementAnalysis);
   }
 

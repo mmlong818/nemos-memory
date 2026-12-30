@@ -186,6 +186,15 @@ export interface PriorStatementSource {
   eventSeq: number;
 }
 
+export interface StatementReviewClaim {
+  tenantId: string;
+  userId: string;
+  sourceId: string;
+  version: string;
+  policyKey: string;
+  owner: string;
+}
+
 export interface Storage {
   listPriorStatementSources(
     tenantId: string, userId: string, spaceId: string, conversationId: string,
@@ -194,6 +203,17 @@ export interface Storage {
   isStatementSourceRetracted(tenantId: string, userId: string, sourceId: string): boolean;
   hasStatementAnalysis(tenantId: string, userId: string, sourceId: string, version: string): boolean;
   insertStatementAnalysis(record: StoredStatementAnalysis): void;
+  enqueueStatementReview(record: StoredStatementAnalysis, policyKey: string, maxPending: number): boolean;
+  claimStatementReview(
+    tenantId: string, version: string, policyKey: string, owner: string, now: number, leaseUntil: number, concurrency: number,
+  ): StatementReviewClaim | null;
+  hasPendingStatementReviews(tenantId: string, version: string, policyKey: string): boolean;
+  abandonStatementReviews(tenantId: string, version: string, policyKey: string): void;
+  settleStatementReview(
+    claim: StatementReviewClaim,
+    patch: Partial<Pick<StoredStatementAnalysis, "processingStatus" | "errorCode" | "invalidatedReason" | "reasons">>
+      | StoredStatementAnalysis | null,
+  ): boolean;
   listStatementAnalysisRecords(
     access: RealWorldObservationAccess,
     filter: StatementAnalysisFilter,

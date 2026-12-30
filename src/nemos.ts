@@ -10,6 +10,7 @@ import { NemosWorker } from "./queue.js";
 import { LifecycleOrchestrator } from "./lifecycle.js";
 import { RecallTraceStore } from "./recall.js";
 import { EmbeddingIntegrityManager } from "./integrity.js";
+import { validateStatementProviderPolicyId } from "./statement-review-worker.js";
 import type {
   EmbeddingIntegrityRepairOptions,
   EmbeddingIntegrityRepairResult,
@@ -55,6 +56,7 @@ export class Nemos {
   private readonly realWorldEvents: RealWorldEventShadowObserver;
   private readonly integrity: EmbeddingIntegrityManager;
   private readonly startupIntegrityRecovery: Promise<EmbeddingIntegrityRepairResult | null> | null;
+  private closing?: Promise<void>;
   private readonly recallTraces = new RecallTraceStore();
 
   constructor(config: NemosConfig) {
@@ -91,6 +93,7 @@ export class Nemos {
       && !["off", "local", "llm"].includes(f.realWorldEvents.semanticStatements.mode)) {
       throw new Error("[nemos] features.realWorldEvents.semanticStatements.mode must be 'off', 'local', or 'llm'");
     }
+    validateStatementProviderPolicyId(f?.realWorldEvents?.semanticStatements?.providerPolicyId);
 
     this.storage = makeStorage(config.storage);
     this.llm = makeProvider(config.llm);
@@ -243,12 +246,14 @@ export class Nemos {
    * 无在途工作时同步关闭，未 await 的旧调用方行为不变。
    */
   close(): Promise<void> {
+    if (this.closing) return this.closing;
     this.worker.stop();
-    if (!this.startupIntegrityRecovery && !this.worker.hasInFlight()) {
+    const statementDrain = this.realWorldEvents.stopStatementReviews();
+    if (!this.startupIntegrityRecovery && !this.worker.hasInFlight() && !statementDrain) {
       this.storage.close();
-      return Promise.resolve();
+      return this.closing = Promise.resolve();
     }
-    return (this.startupIntegrityRecovery ?? Promise.resolve())
+    return this.closing = Promise.all([this.startupIntegrityRecovery, statementDrain])
       .then(() => this.worker.hasInFlight() ? this.worker.drain() : undefined)
       .then(() => this.storage.close());
   }

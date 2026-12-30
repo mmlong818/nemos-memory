@@ -353,6 +353,7 @@ export class RealWorldEventShadowAudit {
   constructor(
     private readonly storage: Storage, private readonly resolverVersion: string,
     private readonly statementsEnabled = false,
+    private readonly flushStatements?: () => Promise<void>,
   ) {}
 
   /** The trusted application supplies the caller's current viewer grants and source partition. */
@@ -360,6 +361,11 @@ export class RealWorldEventShadowAudit {
     access: RealWorldObservationAccess, filter: StatementAnalysisFilter = {},
   ): StatementAnalysisAudit[] {
     return this.statementsEnabled ? listStatementAnalyses(this.storage, access, filter) : [];
+  }
+
+  /** Drain this SDK tenant's statement review queue; local/off statements have no queue. */
+  async flushStatementReviews(): Promise<void> {
+    await this.flushStatements?.();
   }
 
   diagnose(

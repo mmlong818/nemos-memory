@@ -1,8 +1,8 @@
 import type { EventRelation, LLMProvider, StatementRelation } from "./types.js";
 import { assessStatement, classifyStatement, sameStatementTopic, statementTerms } from "./statement-shadow-semantics.js";
 import {
-  checkStatementReviewAxis, parseStatementModelObject, requestStatementModel, STATEMENT_REVIEW_SYSTEM,
-  type StatementReviewEvidence,
+  checkStatementReviewAxis, coversStatementPassage, locateStatementQuote, parseStatementModelObject, requestStatementModel,
+  STATEMENT_REVIEW_SYSTEM, type StatementReviewEvidence,
 } from "./statement-shadow-verifier.js";
 
 export interface StatementSource {
@@ -25,8 +25,10 @@ export interface StatementSource {
 
 export interface StatementShadowOptions {
   provider?: LLMProvider;
-  /** Shared proposal and verification budget (default 1500, clamped to 1..5000 ms). */
+  /** Proposal budget, default 1500 ms, max 5000. Specifying this alone preserves the old shared budget. */
   timeoutMs?: number;
+  /** Independent review budget, default 15000 ms, max 30000. Set explicitly with timeoutMs to opt out of the legacy shared budget. */
+  reviewTimeoutMs?: number;
   /** Allows sources marked sensitive; apparent credentials are always excluded. */
   allowSensitive?: boolean;
   maxCandidates?: number;
@@ -41,19 +43,25 @@ export interface StatementLink {
   targetQuote: string;
 }
 
+export type StatementAnalysisStage = "none" | "proposed" | "grounded" | "semantically_supported" | "disputed" | "needs_context";
+
 export interface StatementAnalysis {
   intent: string;
   candidateIds: string[];
   /** Unguaranteed hypothesis; external quotations are retained only after literal grounding. */
   proposal: StatementLink | null;
-  /** Independently checked shadow link, never an instruction to mutate facts. */
+  /** A semantically supported shadow link, not a factual confirmation. */
   verified: StatementLink | null;
   reasons: string[];
-  /** Present on fresh analyses; older persisted audit projections may omit it. */
+  /** Present on fresh analyses; older persisted audit projections may omit these fields. */
+  stage?: StatementAnalysisStage;
+  mayModifyMemory?: false;
   diagnostics?: StatementShadowDiagnostics;
 }
 
 export interface StatementShadowResult extends StatementAnalysis {
+  stage: StatementAnalysisStage;
+  mayModifyMemory: false;
   diagnostics: StatementShadowDiagnostics;
 }
 
@@ -62,6 +70,7 @@ type SemanticSource = "none" | "local" | "provider_review";
 export interface StatementShadowDiagnostics {
   providerCalls: number;
   proposalEvidence: "not_checked" | "rejected" | "grounded" | "complete";
+  proposalRanges?: StatementReviewEvidence;
   semantic: { statement: SemanticSource; event: SemanticSource };
   review: "not_attempted" | "supported" | "partial" | "rejected" | "budget_exhausted" | "timeout" | "error";
   reviewEvidence: { statement?: StatementReviewEvidence; event?: StatementReviewEvidence };
@@ -133,14 +142,19 @@ function decode(raw: string, current: StatementSource, candidates: readonly Stat
   const target = candidates[Number(p.targetId.slice(1)) - 1];
   if (!target) return "provider_target_not_candidate";
   if (!STATEMENTS.has(p.statementRelation) || !EVENTS.has(p.eventRelation)) return "provider_invalid_relation";
-  if (typeof p.currentQuote !== "string" || !p.currentQuote.trim() || !current.text.includes(p.currentQuote)
-    || typeof p.targetQuote !== "string" || !p.targetQuote.trim() || !target.text.includes(p.targetQuote)) {
+  if (typeof p.currentQuote !== "string" || !locateStatementQuote(current.text, p.currentQuote)
+    || typeof p.targetQuote !== "string" || !locateStatementQuote(target.text, p.targetQuote)) {
     return "provider_quotes_not_grounded";
   }
   return {
     targetId: target.id, statementRelation: p.statementRelation as StatementRelation,
     eventRelation: p.eventRelation as EventRelation, currentQuote: p.currentQuote, targetQuote: p.targetQuote,
   };
+}
+
+function contextStage(reason: string): StatementAnalysisStage {
+  if (/conflict|contradict|disagree|mismatch/u.test(reason)) return "disputed";
+  return "needs_context";
 }
 
 /** Audit only. The caller supplies the authenticated current partition and authoritative source metadata. */
@@ -151,9 +165,11 @@ export async function analyzeStatementShadow(
     providerCalls: 0, proposalEvidence: "not_checked", semantic: { statement: "none", event: "none" },
     review: "not_attempted", reviewEvidence: {},
   };
-  const result: StatementShadowResult = { intent: "unknown", candidateIds: [], proposal: null, verified: null, reasons: [], diagnostics };
-  const stop = (reason: string): StatementShadowResult => {
+  const result: StatementShadowResult = { intent: "unknown", candidateIds: [], proposal: null, verified: null,
+    reasons: [], stage: "none", mayModifyMemory: false, diagnostics };
+  const stop = (reason: string, stage?: StatementAnalysisStage): StatementShadowResult => {
     result.reasons.push(reason);
+    if (stage) result.stage = stage;
     return result;
   };
   if (!usableIdentity(current)) return stop("current_invalid_identity");
@@ -195,6 +211,7 @@ export async function analyzeStatementShadow(
     { current: current.speakerId, target: source.speakerId })]));
   const matches = [...assessed].filter(([, assessment]) => assessment.relation !== "unknown");
   if (options.provider) {
+    const legacySharedBudget = options.reviewTimeoutMs === undefined && options.timeoutMs !== undefined;
     const deadline = performance.now() + bounded(options.timeoutMs, 1_500, 1, 5_000);
     diagnostics.providerCalls++;
     const response = await requestStatementModel(options.provider, SYSTEM, JSON.stringify({
@@ -207,21 +224,33 @@ export async function analyzeStatementShadow(
       return stop(link);
     }
     result.proposal = link;
+    result.stage = "proposed";
     diagnostics.proposalEvidence = "grounded";
     const target = candidates.find(({ id }) => id === link.targetId)!;
-    const assessment = assessed.get(link.targetId)!;
-    if (!/[\p{L}\p{N}]/u.test(assessment.currentEvidence) || !/[\p{L}\p{N}]/u.test(assessment.targetEvidence)
-      || !link.currentQuote.includes(assessment.currentEvidence) || !link.targetQuote.includes(assessment.targetEvidence)) {
+    const currentRange = locateStatementQuote(current.text, link.currentQuote)!;
+    const targetRange = locateStatementQuote(target.text, link.targetQuote)!;
+    diagnostics.proposalRanges = { current: currentRange, target: targetRange };
+    if (!coversStatementPassage(current.text, currentRange) || !coversStatementPassage(target.text, targetRange)) {
       return stop("provider_quotes_incomplete");
     }
     diagnostics.proposalEvidence = "complete";
+    result.stage = "grounded";
     if (link.statementRelation === "unknown" && link.eventRelation === "unknown") return stop("provider_statement_unknown");
-    if (assessment.relation === "unknown" && !assessment.reviewable) return stop(assessment.reason);
-    if (assessment.relation !== "unknown" && link.statementRelation !== "unknown"
-      && assessment.relation !== link.statementRelation) return stop("semantic_relation_conflict");
-    if (matches.some(([id]) => id !== target.id)) return stop("ambiguous_verified_target");
+    const sameConversation = current.conversationId === target.conversationId;
+    const uniqueRecent = recentSources === 1 && recentConversation(current, target);
+    const speakers = { current: current.speakerId, target: target.speakerId };
+    const assessPassage = (left: string, right: string) => assessStatement(left, right, classifyStatement(left), uniqueRecent, speakers);
+    const whole = assessed.get(link.targetId)!;
+    const passage = assessPassage(link.currentQuote, link.targetQuote);
+    for (const scope of [whole, passage]) {
+      if (scope.relation === "unknown" && !scope.reviewable) return stop(scope.reason, contextStage(scope.reason));
+      if (scope.relation !== "unknown" && link.statementRelation !== "unknown"
+        && scope.relation !== link.statementRelation) return stop("semantic_relation_conflict", "disputed");
+    }
+    if (matches.some(([id]) => id !== target.id)) return stop("ambiguous_verified_target", "needs_context");
 
-    const statementLocal = assessment.relation !== "unknown" && assessment.relation === link.statementRelation;
+    // Partial passages can be adjudicated against the full messages, but never shortcut to a local match.
+    const statementLocal = whole.relation !== "unknown" && whole.relation === passage.relation && whole.relation === link.statementRelation;
     const hypotheses = {
       ...(!statementLocal && link.statementRelation !== "unknown" ? { statement: link.statementRelation } : {}),
       ...(link.eventRelation !== "unknown" ? { event: link.eventRelation } : {}),
@@ -229,46 +258,71 @@ export async function analyzeStatementShadow(
     const axes = Object.keys(hypotheses) as (keyof typeof hypotheses)[];
     if (axes.length && ranked.some(({ source }) => source.id !== target.id && assessed.get(source.id)?.reviewable
       && (sameStatementTopic(source.text, target.text) || source.text.trim() === target.text.trim()))) {
-      return stop("ambiguous_verified_target");
+      return stop("ambiguous_verified_target", "needs_context");
     }
     if (statementLocal) {
       diagnostics.semantic.statement = "local";
       result.verified = { ...link, eventRelation: "unknown" };
-      result.reasons.push(assessment.reason);
+      result.stage = "semantically_supported";
+      result.reasons.push(whole.reason);
     }
     if (!axes.length) return result;
-    const payload = JSON.stringify({ current: current.text, target: target.text, hypotheses });
-    const remaining = deadline - performance.now();
-    if (remaining < MIN_REVIEW_MS) {
+    const payload = JSON.stringify({ current: current.text, target: target.text, hypotheses, context: {
+      sameConversation, uniqueRecent, currentSpeaker: speakers.current?.trim() ? "speaker1" : null,
+      targetSpeaker: speakers.target?.trim() ? speakers.target === speakers.current ? "speaker1" : "speaker2" : null,
+    } });
+    const reviewMs = legacySharedBudget ? deadline - performance.now() : bounded(options.reviewTimeoutMs, 15_000, 1, 30_000);
+    if (legacySharedBudget && reviewMs < MIN_REVIEW_MS) {
       diagnostics.review = "budget_exhausted";
       return stop("review_budget_exhausted");
     }
     diagnostics.providerCalls++;
-    const review = await requestStatementModel(options.provider, STATEMENT_REVIEW_SYSTEM, payload, remaining);
+    const review = await requestStatementModel(options.provider, STATEMENT_REVIEW_SYSTEM, payload, reviewMs);
     if ("reason" in review) {
       diagnostics.review = review.reason;
       return stop(`review_${review.reason}`);
     }
     const verdicts = parseStatementModelObject(review.raw);
     let supported = 0;
+    let missingContext = false;
+    let disputed = false;
+    let verifiedQuotes: Pick<StatementLink, "currentQuote" | "targetQuote"> | undefined;
     for (const axis of axes) {
-      const checked = checkStatementReviewAxis(verdicts?.[axis], axis, hypotheses[axis]!, current.text, target.text,
-        link.currentQuote, link.targetQuote, { current: current.speakerId, target: target.speakerId });
+      const checked = checkStatementReviewAxis(verdicts?.[axis], axis, hypotheses[axis]!, current.text, target.text);
       if ("reason" in checked) {
         result.reasons.push(`review_${axis}_${checked.reason}`);
+        disputed ||= contextStage(checked.reason) === "disputed";
+        missingContext ||= ["ambiguous", "insufficient", "evidence_not_located", "evidence_incomplete", "independent_relation_missing"].includes(checked.reason);
+        continue;
+      }
+      const cited = { currentQuote: current.text.slice(checked.evidence.current.start, checked.evidence.current.end),
+        targetQuote: target.text.slice(checked.evidence.target.start, checked.evidence.target.end) };
+      const checkedPassage = assessPassage(cited.currentQuote, cited.targetQuote);
+      const citedConflict = checkedPassage.relation === "unknown" && !checkedPassage.reviewable ? checkedPassage.reason
+        : axis === "statement" && checkedPassage.relation !== "unknown" && checkedPassage.relation !== link.statementRelation
+          ? "semantic_relation_conflict" : null;
+      if (citedConflict) {
+        result.reasons.push(`review_${axis}_${citedConflict}`);
+        disputed ||= contextStage(citedConflict) === "disputed";
+        missingContext ||= contextStage(citedConflict) === "needs_context";
         continue;
       }
       supported++;
       diagnostics.semantic[axis] = "provider_review";
       diagnostics.reviewEvidence[axis] = checked.evidence;
+      verifiedQuotes ??= cited;
       result.reasons.push(`review_${axis}_supported`);
     }
     diagnostics.review = supported === axes.length ? "supported" : supported ? "partial" : "rejected";
     if (supported) {
-      result.verified = { ...link,
+      result.stage = "semantically_supported";
+      result.verified = { ...link, ...(statementLocal ? {} : verifiedQuotes),
         statementRelation: diagnostics.semantic.statement === "none" ? "unknown" : link.statementRelation,
         eventRelation: diagnostics.semantic.event === "none" ? "unknown" : link.eventRelation,
       };
+    } else if (!result.verified) {
+      if (disputed) result.stage = "disputed";
+      else if (missingContext) result.stage = "needs_context";
     }
     return result;
   }
@@ -276,9 +330,9 @@ export async function analyzeStatementShadow(
   if (!matches.length) {
     const reason = candidates.length === 1 ? assessed.get(candidates[0].id)!.reason
       : [...assessed.values()].some(({ reason }) => reason === "reference_not_unique") ? "reference_not_unique" : "local_semantics_unverified";
-    return stop(reason);
+    return stop(reason, reason === "local_semantics_unverified" ? "none" : contextStage(reason));
   }
-  if (matches.length !== 1) return stop("ambiguous_verified_target");
+  if (matches.length !== 1) return stop("ambiguous_verified_target", "needs_context");
   const [[id, match]] = matches;
   if (!result.candidateIds.includes(id)) return stop("verified_target_outside_shortlist");
   const link: StatementLink = {
@@ -287,6 +341,7 @@ export async function analyzeStatementShadow(
   };
   result.proposal = link;
   result.verified = { ...link };
+  result.stage = "semantically_supported";
   diagnostics.proposalEvidence = "complete";
   diagnostics.semantic.statement = "local";
   return stop(match.reason);

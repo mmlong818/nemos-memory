@@ -45,6 +45,7 @@ import type {
   IngestQueueRow,
   ProspectivePatch,
   PriorStatementSource,
+  StatementReviewClaim,
   SearchFilter,
   Storage,
   StorageNamespace,
@@ -58,6 +59,7 @@ import { ensureMemoryQualityMetadata } from "../salience.js";
 import { memorySearchTokens } from "../memory-text.js";
 import { parseMemoryTimestamp } from "../memory-time.js";
 import type { StatementAnalysisFilter, StoredStatementAnalysis } from "../statement-shadow-audit.js";
+import { STATEMENT_SHADOW_VERSION } from "../statement-shadow-audit.js";
 
 function realWorldReadLimit(value: number | undefined): number {
   return Math.max(1, Math.min(500, Number.isInteger(value) ? value! : 200));
@@ -113,6 +115,10 @@ export class InMemoryStorage implements Storage {
   private readonly realWorldEventRelations = new Map<string, EventRelationAudit>();
   private readonly statementAnalyses = new Map<string, StoredStatementAnalysis>();
   private readonly statementRevocations = new Set<string>();
+  private readonly statementReviewJobs = new Map<string, {
+    tenantId: string; userId: string; sourceId: string; version: string; policyKey: string;
+    owner: string | null; leaseUntil: number;
+  }>();
 
   listPriorStatementSources(
     tenantId: string, userId: string, spaceId: string, conversationId: string,
@@ -146,6 +152,64 @@ export class InMemoryStorage implements Storage {
     if (!this.statementAnalyses.has(key)) this.statementAnalyses.set(key, structuredClone(record));
   }
 
+  enqueueStatementReview(record: StoredStatementAnalysis, policyKey: string, maxPending: number): boolean {
+    const { tenantId, userId, sourceId, version } = record;
+    const key = JSON.stringify([tenantId, userId, sourceId, version]);
+    if (this.statementAnalyses.has(key)) return false;
+    const full = [...this.statementReviewJobs.values()].filter((job) => job.tenantId === tenantId
+      && job.version === version && job.policyKey === policyKey).length >= maxPending;
+    if (full) {
+      this.insertStatementAnalysis({ ...record, processingStatus: "failed", errorCode: "queue_full", reasons: ["queue_full"] });
+      return false;
+    }
+    this.insertStatementAnalysis(record);
+    this.statementReviewJobs.set(key, { tenantId, userId, sourceId, version, policyKey, owner: null, leaseUntil: 0 });
+    return true;
+  }
+
+  claimStatementReview(
+    tenantId: string, version: string, policyKey: string, owner: string, now: number, leaseUntil: number, concurrency: number,
+  ): StatementReviewClaim | null {
+    const jobs = [...this.statementReviewJobs.values()].filter((job) => job.tenantId === tenantId && job.version === version);
+    if (jobs.filter((job) => job.leaseUntil > now).length >= concurrency) return null;
+    const job = jobs.find((item) => item.policyKey === policyKey && item.leaseUntil <= now);
+    if (!job) return null;
+    job.owner = owner;
+    job.leaseUntil = leaseUntil;
+    return { tenantId, version, policyKey, userId: job.userId, sourceId: job.sourceId, owner };
+  }
+
+  hasPendingStatementReviews(tenantId: string, version: string, policyKey: string): boolean {
+    return [...this.statementReviewJobs.values()].some((job) => job.tenantId === tenantId
+      && job.version === version && job.policyKey === policyKey);
+  }
+
+  abandonStatementReviews(tenantId: string, version: string, policyKey: string): void {
+    for (const [key, job] of this.statementReviewJobs) {
+      if (job.tenantId !== tenantId || job.version !== version || job.policyKey !== policyKey) continue;
+      const analysis = this.statementAnalyses.get(key);
+      if (analysis) this.statementAnalyses.set(key, { ...analysis, processingStatus: "failed", errorCode: "worker_error",
+        invalidatedReason: "statement_provider_instance_closed", reasons: ["statement_provider_instance_closed"] });
+      this.statementReviewJobs.delete(key);
+    }
+  }
+
+  settleStatementReview(claim: StatementReviewClaim, patch: Parameters<Storage["settleStatementReview"]>[1]): boolean {
+    const { tenantId, userId, sourceId, version, owner } = claim;
+    const key = JSON.stringify([tenantId, userId, sourceId, version]);
+    const job = this.statementReviewJobs.get(key);
+    const row = this.statementAnalyses.get(key);
+    if (!job || !row || job.owner !== owner || job.policyKey !== claim.policyKey) return false;
+    if (!patch) {
+      job.owner = null;
+      job.leaseUntil = 0;
+    } else {
+      this.statementAnalyses.set(key, structuredClone({ ...row, ...patch }));
+      this.statementReviewJobs.delete(key);
+    }
+    return true;
+  }
+
   listStatementAnalysisRecords(
     access: RealWorldObservationAccess, filter: StatementAnalysisFilter, limit: number,
   ): StoredStatementAnalysis[] {
@@ -154,7 +218,10 @@ export class InMemoryStorage implements Storage {
         && row.spaceId === access.spaceId && row.visibilityKey === access.visibilityKey
         && (filter.sourceId === undefined || row.sourceId === filter.sourceId)
         && (filter.conversationId === undefined || row.conversationId === filter.conversationId))
-      .sort((left, right) => right.eventSeq - left.eventSeq || left.version.localeCompare(right.version))
+      .sort((left, right) => right.eventSeq - left.eventSeq
+        || Number(right.version === STATEMENT_SHADOW_VERSION) - Number(left.version === STATEMENT_SHADOW_VERSION)
+        || Number(/-alpha\.(\d+)$/.exec(right.version)?.[1] ?? 0) - Number(/-alpha\.(\d+)$/.exec(left.version)?.[1] ?? 0)
+        || right.version.localeCompare(left.version))
       .slice(0, limit)
       .map((row) => structuredClone(row));
   }

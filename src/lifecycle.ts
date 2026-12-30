@@ -43,7 +43,10 @@ export class LifecycleOrchestrator {
     archival.generation = 0;
     const event = this.storage.transaction(() => {
       const existing = this.storage.getEventMetadata(archival.id);
-      if (existing) return existing;
+      if (existing) {
+        this.realWorldEvents?.reserveStatementReview(tenantId, userId, archival, existing);
+        return existing;
+      }
       const event = this.storage.ensureEventMetadata({
         event_id: archival.id,
         tenant_id: tenantId,
@@ -55,6 +58,7 @@ export class LifecycleOrchestrator {
       });
       this.storage.insert(tenantId, userId, archival);
       this.writeStage(archival.id, "append", "completed", 0, appendMetadata);
+      this.realWorldEvents?.reserveStatementReview(tenantId, userId, archival, event);
       return event;
     });
     await this.realWorldEvents?.observeCommitted(tenantId, userId, archival);

@@ -791,6 +791,18 @@ function applyV05Migrations(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_statement_analysis_partition
       ON nemos_statement_analyses(tenant_id, user_id, space_id, visibility_key, event_seq DESC);
+    CREATE TABLE IF NOT EXISTS nemos_statement_review_jobs_v2 (
+      queue_id INTEGER PRIMARY KEY,
+      tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, source_id TEXT NOT NULL, version TEXT NOT NULL,
+      policy_key TEXT NOT NULL CHECK(length(policy_key)>0), owner TEXT, lease_until INTEGER,
+      UNIQUE (tenant_id, user_id, source_id, version),
+      FOREIGN KEY (tenant_id, user_id, source_id, version)
+        REFERENCES nemos_statement_analyses(tenant_id, user_id, source_id, version) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_statement_review_policy_queue
+      ON nemos_statement_review_jobs_v2(tenant_id, version, policy_key, queue_id);
+    CREATE INDEX IF NOT EXISTS idx_statement_review_active_leases
+      ON nemos_statement_review_jobs_v2(tenant_id, version, lease_until) WHERE lease_until IS NOT NULL;
     CREATE TABLE IF NOT EXISTS nemos_statement_revocations (
       tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, source_id TEXT NOT NULL,
       PRIMARY KEY (tenant_id, user_id, source_id)
@@ -941,6 +953,21 @@ function applyV05Migrations(db: Database.Database): void {
     (db.prepare(`PRAGMA table_info(real_world_event_operations)`).all() as Array<{ name: string }>)
       .map((row) => row.name),
   );
+  // Pre-policy jobs have no trustworthy outbound route. New workers never claim from this table,
+  // and an older binary cannot claim jobs from the new table.
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nemos_statement_review_jobs'").get()
+    && db.prepare("SELECT 1 FROM nemos_statement_review_jobs LIMIT 1").get()) {
+    db.transaction(() => db.exec(`
+      UPDATE nemos_statement_analyses AS a SET analysis_json=json_set(analysis_json,
+        '$.processingStatus', 'failed', '$.errorCode', 'worker_error',
+        '$.invalidatedReason', 'statement_provider_policy_unbound', '$.reasons', json_array('statement_provider_policy_unbound'))
+      WHERE EXISTS (
+        SELECT 1 FROM nemos_statement_review_jobs q
+        WHERE q.tenant_id=a.tenant_id AND q.user_id=a.user_id AND q.source_id=a.source_id AND q.version=a.version
+      );
+      DELETE FROM nemos_statement_review_jobs;
+    `)).immediate();
+  }
   if (!operationColumns.has("payload_json")) {
     db.exec(`ALTER TABLE real_world_event_operations ADD COLUMN payload_json TEXT`);
   }

@@ -64,6 +64,7 @@ export {
 export {
   analyzeStatementShadow,
   type StatementAnalysis,
+  type StatementAnalysisStage,
   type StatementLink,
   type StatementShadowDiagnostics,
   type StatementShadowOptions,
@@ -72,7 +73,11 @@ export {
 export {
   STATEMENT_SHADOW_VERSION,
   type StatementAnalysisAudit,
+  type StatementAnalysisError,
   type StatementAnalysisFilter,
+  type StatementEvidenceLocation,
+  type StatementEvidenceRange,
+  type StatementProcessingStatus,
 } from "./statement-shadow-audit.js";
 
 // v0.8：五层可见性辅助函数

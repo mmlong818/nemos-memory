@@ -1302,16 +1302,20 @@ export interface RealWorldEventsConfig {
     /** Per-pair timeout. The alpha 34 adjudicator applies its own bounded default and cap. */
     timeoutMs?: number;
   };
-  /** Alpha 35 diagnostics over committed archival statements, only in shadow mode. */
+  /** Diagnostics over committed archival statements, only in shadow mode. */
   semanticStatements?: StatementShadowConfig;
 }
 
 export interface StatementShadowConfig {
   mode: "off" | "local" | "llm";
+  /** Stable outbound policy ID. Custom providers without it only process their own SDK instance's jobs. */
+  providerPolicyId?: string;
   /** Defaults to 6, capped at 12. */
   maxCandidates?: number;
-  /** Total model budget in milliseconds, including review. Defaults to 1500, capped at 5000. */
+  /** Proposal budget in milliseconds. Defaults to 1500, capped at 5000. */
   timeoutMs?: number;
+  /** Independent review budget in milliseconds. Defaults to 15000, capped at 30000. */
+  reviewTimeoutMs?: number;
 }
 
 export type EventStatus =

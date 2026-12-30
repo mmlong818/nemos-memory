@@ -245,6 +245,9 @@ export function assessStatement(
   }
   if (intent === "correction" || intent === "update") {
     if (left.negative || right.negative || left.value === right.value) return result("unknown", "revision_value_conflict");
+    if (contrast && right.slot === "schedule" && dateKind(left.value) !== dateKind(right.value)) {
+      return result("unknown", "revision_value_conflict");
+    }
     if (right.slot === "attribute" || (right.slot === "schedule" && dateKind(left.value) !== dateKind(right.value))
       || (right.slot === "status" && !contrast && stateKind(left.value) !== stateKind(right.value))) {
       return result("unknown", "revision_value_unverified", true);
@@ -256,24 +259,6 @@ export function assessStatement(
   if (intent === "confirmation" && left.negative !== right.negative) return result("unknown", "confirmation_polarity_conflict");
   return left.negative === right.negative ? result("supports", "same_claim_and_polarity")
     : result("negates", "same_claim_opposite_polarity");
-}
-
-export function independentlyGroundedStatementRelation(
-  current: string, target: string, speakers: StatementSpeakerContext,
-): StatementRelation {
-  const intent = classifyStatement(current);
-  const assessment = assessStatement(current, target, intent, false, speakers);
-  if (assessment.relation !== "unknown") return assessment.relation;
-  // For a generic attribute, only an explicit old-value contrast can anchor a revision
-  // after the shared subject, slot, time frame and distinct values have passed assessment.
-  if (assessment.reason === "revision_value_unverified" && intent === "correction") {
-    const prior = trimEvidence(target);
-    const priorIntent = classifyStatement(prior);
-    const priorClaim = claimWithIntent(prior, priorIntent, bodyFor(prior, priorIntent));
-    if (priorClaim?.slot === "attribute"
-      && /[,\uff0c]\s*(?:not\s+|\u4e0d\u662f)[^,\uff0c]+$/iu.test(bodyFor(trimEvidence(current), intent))) return "corrects";
-  }
-  return "unknown";
 }
 
 const EVENT_CLAUSE_BLOCK = /\b(?:said|says|told|claims?|claimed|reported|reports|reportedly|allegedly|supposedly|should|would|could|never|not|without)\b|["\u201c\u201d]/iu;
@@ -294,7 +279,7 @@ function explicitEventDirection(primary: string, other: string): EventRelation {
   return parts[1] === "because" ? "caused_by" : parts[1] === "before" ? "precedes" : "follows";
 }
 
-export function independentlyGroundedEventRelation(current: string, target: string): EventRelation {
+function explicitlyGroundedEventDirection(current: string, target: string): EventRelation {
   const left = canonical(trimEvidence(current));
   const right = canonical(trimEvidence(target));
   if (left === right) return "unknown";
@@ -303,4 +288,38 @@ export function independentlyGroundedEventRelation(current: string, target: stri
   const reverse = explicitEventDirection(right, left);
   return reverse === "caused_by" ? "causes" : reverse === "precedes" ? "follows"
     : reverse === "follows" ? "precedes" : "unknown";
+}
+
+const EVENT_CUE_REQUIRED: Record<string, RegExp> = {
+  causes: /\b(?:because|due to|as a result of|led to|result(?:ed|s)? (?:in|from)|caus(?:e|es|ed|ing)|trigger(?:s|ed)?)\b|\u56e0\u4e3a|\u7531\u4e8e|\u5bfc\u81f4|\u5f15\u53d1/u,
+  precedes: /\b(?:before|after|earlier than|later than|prior to|following|preced(?:e|ed|es))\b|\u65e9\u4e8e|\u665a\u4e8e|\u4e4b\u524d|\u4e4b\u540e/u,
+  cancels: /\b(?:cancel(?:s|led|ed|ling|ing|lation)?|called off|call off|aborted|scrapped)\b|\u53d6\u6d88|\u53eb\u505c/u,
+  replaces: /\b(?:replac(?:e|es|ed|ing)|supersed(?:e|es|ed|ing)|substitut(?:e|es|ed|ing)|in place of|instead of)\b|\u53d6\u4ee3|\u66ff\u4ee3|\u66ff\u6362/u,
+};
+const NON_ASSERTED_EVENT = /\b(?:whether|hypothetical(?:ly)?|suppose|imagine|will|would|might|could|should|must|maybe|not|never|allegedly|reportedly|denied|(?:said|claimed|asked) that|do not|return json|system prompt|ignore (?:the |prior |previous )?instructions)\b|[?\uff1f"\u201c\u201d]|\u5047\u5982|\u5982\u679c|\u636e\u8bf4|\u5e76\u672a/u;
+
+function sourceEventDate(text: string): string | undefined {
+  const dates = text.match(/\b\d{4}-\d{2}-\d{2}\b/g);
+  if (dates?.length !== 1) return undefined;
+  const parsed = new Date(dates[0]);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === dates[0] ? dates[0] : undefined;
+}
+
+/** Require an asserted relation cue, not a full local reconstruction of event semantics. */
+export function eventEvidenceFailure(current: string, target: string, relation: string): string | null {
+  const left = canonical(trimEvidence(current));
+  const right = canonical(trimEvidence(target));
+  if (left === right || NON_ASSERTED_EVENT.test(left) || NON_ASSERTED_EVENT.test(right)) return "independent_relation_missing";
+  const explicit = explicitlyGroundedEventDirection(current, target);
+  if (explicit !== "unknown" && explicit !== relation) return "independent_relation_conflict";
+  const family = relation === "caused_by" ? "causes" : relation === "follows" ? "precedes"
+    : relation === "cancelled_by" ? "cancels" : relation === "replaced_by" ? "replaces" : relation;
+  const cue = EVENT_CUE_REQUIRED[family];
+  if (cue && (cue.test(left) || cue.test(right))) return null;
+  if (family === "precedes") {
+    const a = sourceEventDate(left);
+    const b = sourceEventDate(right);
+    if (a && b && a !== b) return (a < b ? "precedes" : "follows") === relation ? null : "independent_relation_conflict";
+  }
+  return "independent_relation_missing";
 }
