@@ -128,7 +128,7 @@ function locallyCovered(item: Ranked, legacy: Ranked): boolean {
     });
 }
 
-type Verdict = { accepted: boolean; code: string; fragment?: Span };
+type Verdict = { accepted: boolean; code: string; fragment?: Span; trace?: string[] };
 
 function coversWithBoundaryOnly(full: Ranked | undefined, item: Ranked): boolean {
   if (!full) return false;
@@ -216,7 +216,7 @@ function foldOverlappingQuotes(selected: Ranked[], verdicts: Map<SemanticEventEx
       for (const member of group) {
         if (!member.diagnostic) continue;
         verdicts.set(member.diagnostic, member === item
-          ? { accepted: true, code: result.diagnostic?.codes[0] ?? "accepted", fragment: span }
+          ? { accepted: true, code: result.diagnostic?.codes[0] ?? "accepted", fragment: span, trace: result.diagnostic?.codes.slice(1) }
           : {
             accepted: false,
             code: result.candidate.extractionChannel === "local" ? "duplicate_local_candidate" : "duplicate_overlapping_candidate",
@@ -230,7 +230,7 @@ function foldOverlappingQuotes(selected: Ranked[], verdicts: Map<SemanticEventEx
   return retained;
 }
 
-export function stabilizeCandidates(entries: ExtractionEntry[], historical = false): {
+export function stabilizeCandidates(entries: ExtractionEntry[], historical = false, preserveTrace = false): {
   selected: Array<Ranked>;
   diagnostics: SemanticEventExtractionDiagnostic[];
 } {
@@ -289,7 +289,9 @@ export function stabilizeCandidates(entries: ExtractionEntry[], historical = fal
       if (!diagnostic) return [];
       const verdict = verdicts.get(diagnostic);
       return [verdict ? {
-        ...diagnostic, accepted: verdict.accepted, codes: [verdict.code], fragment: verdict.fragment ?? diagnostic.fragment,
+        ...diagnostic, accepted: verdict.accepted,
+        codes: [verdict.code, ...(preserveTrace ? verdict.trace ?? diagnostic.codes.slice(1) : [])],
+        fragment: verdict.fragment ?? diagnostic.fragment,
       } : diagnostic];
     }),
   };

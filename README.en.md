@@ -8,7 +8,7 @@ Nemos Memory is built for AI assistants, agents, companion applications, and per
 
 It ships as an embedded TypeScript SDK backed by local SQLite. Applications can integrate it without deploying a separate vector database or memory server.
 
-> Current local source version: `0.7.5-alpha.30`; it has not been published. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. Alpha.30 adds local semantic event-candidate extraction to the independent real-world event shadow and provides explicitly opt-in structured LLM extraction. It does not expose an event reader, event query, or statistics API, and it does not change existing recall, temporal answers, or alpha.27 bounded `event_count`. The package remains `private`.
+> Current local source version: `0.7.5-alpha.38`; it has not been published. Core ingestion, fact evolution, recall, correction, invalidation, and export flows are available. APIs may still change before the stable release. The experimental features below default to off and do not change ordinary recall, temporal answers, or bounded `event_count`. The package remains `private`.
 
 `features.extractionConcurrency` defaults to `3` for long-content chunk extraction. A custom model function must support concurrent calls; if it uses shared mutable state internally, set `extractionConcurrency` to `1` to restore serial extraction.
 
@@ -41,6 +41,26 @@ features: {
 
 Model output is treated as untrusted input. Every evidence value must match one unique archival substring or its supplied offsets exactly; the subject, objects, predicate, quantity, and `time_text` must also be supported directly by that evidence. A model cannot inject a date absent from the source. Today/yesterday and their Chinese equivalents are anchored only to the memory's `event_at` or `valid_at`; `created_at` is never used as event time. Provider failure retains locally controlled candidates and records diagnostics, but enabling the LLM makes the shadow write wait for the provider, so the host remains responsible for timeout, cost, and data-transfer policy.
 
+**Time and identity gates (alpha.38).** With event shadow enabled, new sources use `temporal-v1`, which separates a grounded action from its time. A same-action time quote that is unresolved or ambiguous can leave the action intact with unknown time. A date belonging to a different action cannot be borrowed, and a rescheduled date is not when the rescheduling occurred. Conditions or uncertain claims are not projected as completed facts. Published `overlap-v2` sources keep their original replay rules; no historical projection is migrated. The additional `semanticIdentity` gate is off by default. `{ mode: "diagnostic" }` records local gate reasons without a model call. `{ mode: "llm" }` also requires LLM extraction and only reviews eligible unresolved pairs within a budget (one pair per write by default, capped at four). A shared subject, predicate, or source alone does not establish identity. Review does not override authorization or hard conflicts and does not merge events automatically.
+
+**Optional occurrence review (alpha.38).** In `new Nemos()`, set
+`features.realWorldEvents.semanticExtraction.stateReview` to
+`{ mode: "llm", provider: reviewer, timeoutMs: 300 }` alongside shadow mode and
+LLM extraction. Omit the review provider to reuse the extraction provider in a
+separate request, or use `{ mode: "custom", review }` with a `ShadowStateReviewer`.
+Omitting `stateReview` or setting `{ mode: "off" }` makes no additional calls.
+Only source/proposal conflicts are reviewed (two per source at most, 600 ms per
+review by default, capped at 2 seconds). Review cannot override source evidence;
+an unresolved candidate is not projected. The original extraction prompt,
+sensitive-data opt-in, historical replay and ordinary recall are unchanged.
+
+For an offline check, have a mock extractor propose `completed` for
+`At noon, Mira did not polish brass.` and a mock reviewer return
+`{"state":"negated","cue":"did not"}`. Ingest with `skipAnalysis: true`, then
+inspect `state_source_*`, `state_proposal_*` and `state_review_*` in
+`nemos.realWorldEventShadow().diagnose(access).semantic_extractions` using
+trusted host access. Compare with a run that omits `stateReview`.
+
 Shadow data lives in `real_world_*` storage separate from the five memory layers. Alpha.30 can write candidate `RealWorldEvent` projections, revisions, observation memberships, extraction diagnostics, and same-partition identity assessments. An assessment only reports `same`, `possible`, or `distinct`; it never performs an automatic merge. First-person references resolve only to the current user; other named entities remain provisional and ambiguous pronouns remain ambiguous. Entity IDs are partitioned by tenant, user, scope, and visibility. Records retain source-fragment offsets and structured metadata without copying memory content, and a projection is not a claim of externally verified truth. Forgotten or inactive observed sources are logically retracted and their active memberships are closed.
 
 `nemos.realWorldEventShadow()` is available only in `mode: "shadow"` and returns an isolated experimental audit surface. `diagnose(access)` reads one authorized partition; `merge(access, ids, options)`, `split(access, id, groups, options)`, and `revert(access, operationId, options)` perform explicit reversible mutations using idempotency keys, expected revisions, operation manifests, and storage transactions. For example:
@@ -65,6 +85,15 @@ events.revert(access, operation.id, {
 Both `access` and the namespace context passed to the low-level `extractSemanticEventCandidates(memory, { tenantId, userId })` API must be constructed from trusted host authentication state. Client-asserted tenant, user, scope, or visibility values are not authorization credentials. Neither the local rules nor the structured model channel is a general event-understanding system: coreference, complex time zones, cross-sentence events, automatic merge, complete deletion closure, relationship projection, replay, statistics, a production reader, multi-instance concurrency, and fault-injection acceptance remain incomplete.
 
 `mode: "read"` remains a reserved value with no read capability. Internal tables, projection formats, extraction, and audit APIs may change; applications should remain on `off` or use `shadow` only for controlled inspection.
+
+### Key evidence shadow (experimental)
+
+This feature is off by default. Set `features.keyEvidenceShadow: { enabled: true }`, call `recall()`, and pass the original returned `packet` to `user.recallKeyEvidenceShadow(packet)` on the same `UserMemory` handle. The call only inspects source text authorized by that recall, checks visibility and retraction again at read time, and neither changes recall or ranking nor calls a model.
+
+- **Default (`strategy: "legacy"`):** `recallKeyEvidenceShadow(packet)` retains the alpha.37 prefix scan, candidate selection, ranking, and result fields (`status`, `intent`, `evidence`, `coverage`, and `budget`). Legacy `covered` means that the selected excerpts satisfy that selector's lexical and requested signal checks. It is not confirmation of the answer or facts.
+- **Explicit `strategy: "enhanced"`:** call `user.recallKeyEvidenceShadow(packet, { strategy: "enhanced" })` to enable windowed scanning, weak leads, update annotations, and diagnostics. Each call uses just one strategy under its existing budget; it does not rescan automatically with the other one.
+- `evidence` contains source quotes that met the evidence threshold. `weakEvidence` contains leads with `confidence: "low"`, verbatim text, source IDs, and half-open UTF-16 offsets. Leads can come from lexical and value signals, adjacent sentences in the same paragraph, or compatibility matches that still pass the current safety checks. They use only the budget left after confirmed evidence, do not count toward `coverage.matched`, and produce `partial`, not `covered`, when returned alone.
+- Knowledge updates are evidence annotations only. An explicit update query can return quoted before/after values in `update.transitions` when they bind to the same subject, field, and measurement basis. Missing or conflicting support does not establish a new value. Weak leads never generate transitions, and the result does not write memories or change stored facts.
 
 ## Why Nemos Memory
 

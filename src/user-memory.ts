@@ -626,7 +626,7 @@ export class UserMemory {
     return packet;
   }
 
-  /** Inspect only sources authorized by an actual recall on this UserMemory handle. */
+  /** Inspect sources authorized by this handle's recall. Defaults to the alpha.37 selector. */
   recallKeyEvidenceShadow(packet: MemoryPacket, options: KeyEvidenceShadowOptions = {}): KeyEvidenceShadowResult {
     const enabled = this.config.features?.keyEvidenceShadow?.enabled === true;
     const grant = this.keyEvidenceGrants.get(packet);

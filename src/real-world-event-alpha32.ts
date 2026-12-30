@@ -1,18 +1,15 @@
-import { assessEventIdentity } from "./real-world-event-alpha29.js";
 import {
-  adjudicateSemanticIdentityPair,
+  adjudicateGatedIdentityPair,
   type SemanticIdentityPairInput,
   type SemanticIdentityPairResult,
 } from "./real-world-event-alpha31.js";
-import { recoverEventContext, type RecoveredEventContext } from "./real-world-event-context.js";
-import { groundEventObservation } from "./real-world-event-grounding.js";
+import type { RecoveredEventContext } from "./real-world-event-context.js";
+import { evaluateIdentityGate } from "./real-world-event-identity-gate.js";
 import type { EventIdentityDecision, LLMProvider } from "./types.js";
 
 export const REAL_WORLD_EVENT_ALPHA32_VERSION = "0.7.5-alpha.32";
 export const REAL_WORLD_EVENT_ALPHA33_VERSION = "0.7.5-alpha.33";
 export const REAL_WORLD_EVENT_ALPHA34_VERSION = "0.7.5-alpha.34";
-
-const MAX_EVIDENCE_CHARS = 4_000;
 
 export type SemanticIdentityGateClass =
   | "hard_conflict"
@@ -49,42 +46,16 @@ export interface SemanticIdentityAdjudicationResult extends SemanticIdentityPair
   diagnostic: SemanticIdentityGateDiagnostic;
 }
 
-interface GateSide {
-  subjectKey: string | null;
-  predicateKey: string;
+/** Classifies hard conflicts, evidence gaps, and reviewable soft differences without model use. */
+export function diagnoseSemanticIdentityPair(
+  input: SemanticIdentityPairInput,
+): SemanticIdentityGateDiagnostic {
+  return diagnoseGate(evaluateIdentityGate(input));
 }
 
-function sourceEvidence(side: SemanticIdentityPairInput["left"]): string | null {
-  const fragment = side.observation.source_fragment;
-  if (
-    fragment === null
-    || !Number.isInteger(fragment.start)
-    || !Number.isInteger(fragment.end)
-    || fragment.start < 0
-    || fragment.end <= fragment.start
-    || fragment.end > side.source.content.length
-  ) return null;
-  const evidence = side.source.content.slice(fragment.start, fragment.end);
-  return evidence.trim() && evidence.length <= MAX_EVIDENCE_CHARS ? evidence : null;
-}
-
-function gateSide(side: SemanticIdentityPairInput["left"]): GateSide | null {
-  const evidence = sourceEvidence(side);
-  if (!evidence) return null;
-  if (
-    side.event.tenant_id !== side.observation.tenant_id
-    || side.event.user_id !== side.observation.user_id
-    || side.event.space_id !== side.observation.space_id
-    || side.event.visibility_key !== side.observation.visibility_key
-    || side.observation.retracted_at !== null
-    || side.observation.asserted_event_type !== side.event.event_type
-  ) return null;
-  const grounded = groundEventObservation(side.observation, evidence);
-  return grounded ? { subjectKey: grounded.subjectKey, predicateKey: grounded.predicateKey } : null;
-}
-
-function grounding(left: GateSide | null, right: GateSide | null): SemanticIdentityGateDiagnostic["grounding"] {
-  return {
+function diagnoseGate(gate: ReturnType<typeof evaluateIdentityGate>): SemanticIdentityGateDiagnostic {
+  const { context, deterministic, left, right } = gate;
+  const grounded = {
     leftTrusted: left !== null,
     rightTrusted: right !== null,
     leftSubjectKey: left?.subjectKey ?? null,
@@ -92,18 +63,7 @@ function grounding(left: GateSide | null, right: GateSide | null): SemanticIdent
     leftPredicateKey: left?.predicateKey ?? null,
     rightPredicateKey: right?.predicateKey ?? null,
   };
-}
-
-/** Classifies hard conflicts, evidence gaps, and reviewable soft differences without model use. */
-export function diagnoseSemanticIdentityPair(
-  input: SemanticIdentityPairInput,
-): SemanticIdentityGateDiagnostic {
-  const context = recoverEventContext(input);
-  const deterministic = assessEventIdentity(input.left.event, input.right.event);
-  const left = gateSide(input.left);
-  const right = gateSide(input.right);
-  const grounded = grounding(left, right);
-  if (context.hardConflicts.length > 0) {
+  if (gate.denied || gate.hard.length > 0) {
     return {
       classification: "hard_conflict",
       modelEligible: false,
@@ -117,26 +77,24 @@ export function diagnoseSemanticIdentityPair(
     return {
       classification: "information_insufficient",
       modelEligible: false,
-      codes: ["insufficient_untrusted_evidence"],
-      deterministicDecision: deterministic.decision,
+      codes: ["insufficient_untrusted_evidence", ...new Set(gate.codes)],
+      deterministicDecision: "possible",
       grounding: grounded,
       context,
     };
   }
-  if (deterministic.decision === "same") {
-    if (context.shared.sameEligible) {
-      return {
-        classification: "compatible",
-        modelEligible: false,
-        codes: ["compatible_deterministic_same", "discriminating_identity_evidence"],
-        deterministicDecision: "same",
-        grounding: grounded,
-        context,
-      };
-    }
+  if (gate.deterministicSame) {
+    return {
+      classification: "compatible",
+      modelEligible: false,
+      codes: ["compatible_deterministic_same", "discriminating_identity_evidence"],
+      deterministicDecision: "same",
+      grounding: grounded,
+      context,
+    };
   }
 
-  const codes: string[] = [];
+  const codes = [...gate.codes];
   const exactTime = context.shared.time;
   const leftSubjectKey = context.left.subjectKey ?? left.subjectKey;
   const rightSubjectKey = context.right.subjectKey ?? right.subjectKey;
@@ -169,8 +127,8 @@ export function diagnoseSemanticIdentityPair(
     }
   }
   const hasSoftDifference = codes.some((code) => code.startsWith("soft_"));
-  const modelEligible = (context.shared.sameEligible || context.shared.distinctEligible)
-    && !(subjectsKnown && !subjectMatch);
+  const modelEligible = gate.review;
+  if (!modelEligible) codes.push("insufficient_discriminating_evidence");
   return {
     classification: hasSoftDifference ? "soft_difference" : "information_insufficient",
     modelEligible,
@@ -193,8 +151,9 @@ export async function adjudicateSemanticIdentityPairWithDiagnostics(
   input: SemanticIdentityPairInput,
   options: SemanticIdentityAdjudicationOptions = {},
 ): Promise<SemanticIdentityAdjudicationResult> {
-  const diagnostic = diagnoseSemanticIdentityPair(input);
-  const deterministic = assessEventIdentity(input.left.event, input.right.event);
+  const gate = evaluateIdentityGate(input);
+  const diagnostic = diagnoseGate(gate);
+  const { deterministic } = gate;
   if (diagnostic.classification === "hard_conflict" || diagnostic.classification === "compatible") {
     return withDiagnostic(diagnostic, {
       decision: diagnostic.classification === "hard_conflict" ? "distinct" : "same",
@@ -222,11 +181,11 @@ export async function adjudicateSemanticIdentityPairWithDiagnostics(
       evidence: null,
     });
   }
-  const pair = await adjudicateSemanticIdentityPair(input, {
+  const pair = await adjudicateGatedIdentityPair(input, {
     provider: options.provider,
     timeoutMs: options.timeoutMs,
     allowSensitive: options.allowSensitive,
-  });
+  }, gate);
   return withDiagnostic(diagnostic, {
     ...pair,
     reasons: [...diagnostic.codes, ...pair.reasons],

@@ -8,7 +8,7 @@ Nemos Memory 面向 AI 助理、Agent、陪伴应用和个人知识工具。它�
 
 项目以嵌入式 TypeScript SDK 交付，默认数据存储为本机 SQLite。应用可以直接接入，不需要另行部署向量数据库或记忆服务器。
 
-> 当前本地源码版本：`0.7.5-alpha.30`，尚未发布。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。alpha.30 在默认关闭的独立真实世界事件 shadow 中加入本地语义事件候选抽取，并提供显式 opt-in 的结构化 LLM 抽取。它不提供事件 reader、事件查询或统计，也不改变现有召回、时间答案和 alpha.27 的有界 `event_count`。该包保持 `private`。
+> 当前本地源码版本：`0.7.5-alpha.38`，尚未发布。核心写入、事实更新、召回、纠正、失效和导出链路已经可用；API 在正式版前仍可能调整。下述实验功能默认关闭，不改变正式召回、时间答案或有界 `event_count`。该包保持 `private`。
 
 长内容分块抽取的 `features.extractionConcurrency` 默认值为 `3`。使用自定义模型函数时，该函数需要支持并发调用；如果函数内部使用共享可变状态，请将 `extractionConcurrency` 设为 `1`，恢复串行抽取。
 
@@ -41,6 +41,31 @@ features: {
 
 模型输出按不可信输入处理。每个 evidence 必须精确对应 archival 原文中的唯一子串或匹配指定起止位置；主体、对象、谓词、数量和 `time_text` 也必须由该 evidence 直接支持。模型不能注入原文没有的日期；today/yesterday 及对应中文相对日期只按 memory 的 `event_at` 或 `valid_at` 锚定，绝不使用 `created_at` 充当事件时间。模型失败会保留本地受控候选并写入诊断，但启用 LLM 会让 shadow 写入等待 provider，宿主仍需自行约束超时、成本和数据发送策略。
 
+**时间与身份门控（alpha.38）。** 启用事件 shadow 后，新来源使用 `temporal-v1`：区分已证动作和时间是否可解析。同一动作分句内有原文依据但时间无法解析或仍有歧义时，保留已证动作、时间记为未知；不借用另一动作的日期，也不把改期目标当作改期发生时间。条件和不确定陈述不成为完成事实。已发布的 `overlap-v2` 来源仍走原重放规则，不迁移旧投影。额外的 `semanticIdentity` 门控默认关闭：`{ mode: "diagnostic" }` 只记录本地门控理由；`{ mode: "llm" }` 还需要显式启用 LLM 抽取，且只对合资格、仍待核实的候选对进行有预算的复核（每次写入默认 1 对，上限 4 对）。共享主体、谓词或同一来源本身不证明是同一事件；复核不绕过权限或硬冲突，也不自动归并。
+
+**可选：事实状态三方裁决（alpha.38）。** 在 `new Nemos()` 的 `features.realWorldEvents.semanticExtraction.stateReview` 显式启用。它只在 `shadow`、LLM 抽取已开启、且模型提议与原文状态冲突时复核；不改变原抽取请求。省略或设为 `{ mode: "off" }` 时没有追加调用。
+
+```typescript
+const nemos = new Nemos({
+  storage: { type: "memory" },
+  llm: { provider: "custom", name: "fixture", chat: mockExtractionProvider.chat },
+  features: {
+    realWorldEvents: {
+      mode: "shadow",
+      semanticExtraction: {
+        mode: "llm",
+        provider: mockExtractionProvider,
+        stateReview: { mode: "llm", provider: mockReviewProvider, timeoutMs: 300 },
+      },
+    },
+  },
+});
+await nemos.forUser("reader").ingest("At noon, Mira did not polish brass.", { skipAnalysis: true });
+const { semantic_extractions } = nemos.realWorldEventShadow().diagnose(access);
+```
+
+离线评测可让抽取 mock 提议 `completed`，让复核 mock 返回 `{"state":"negated","cue":"did not"}`。按 `fragment` 检查 `state_source_*`、`state_proposal_*`、`state_review_*`，再与省略 `stateReview` 的对照比较；`access` 必须由宿主可信授权层构造。也可用 `mode: "llm"` 省略复核 provider（单独请求复用抽取 provider），或用 `{ mode: "custom", review, timeoutMs }` 注册 `ShadowStateReviewer`。每来源最多复核两次，默认每次 600 ms、上限 2 秒。复核只能确认原文证据；无法确认就不投影争议候选。敏感原文仍受抽取的 `allowSensitive` 控制，旧格式重放不启用该复核，正常召回不变。
+
 shadow 数据存放在与五层记忆分离的 `real_world_*` 存储中。alpha.30 可为候选写入 `RealWorldEvent` 投影、revision、observation membership、抽取诊断及同分区身份评估；身份评估只给出 `same`、`possible` 或 `distinct` 诊断，不会自动归并事件。第一人称只解析为当前 user；其他命名实体保持 provisional，模糊代词保持 ambiguous。实体 ID 按 tenant、user、scope 和 visibility partition 隔离。记录保存来源片段位置和结构化元数据，不复制 memory 正文，也不宣称投影是已验证的客观事实。遗忘或后续失效的已观测来源会被逻辑撤回，并关闭相应 active membership。
 
 `nemos.realWorldEventShadow()` 仅在 `mode: "shadow"` 下可用，返回隔离的实验性审计面：`diagnose(access)` 查看当前分区快照；`merge(access, ids, options)`、`split(access, id, groups, options)` 和 `revert(access, operationId, options)` 使用幂等键、预期 revision、操作清单与存储事务执行显式可逆变更。例如：
@@ -65,6 +90,15 @@ events.revert(access, operation.id, {
 `access` 以及低层 `extractSemanticEventCandidates(memory, { tenantId, userId })` 的 namespace context 必须由宿主从可信认证状态构造，不能把客户端自报的 tenant、user、scope 或 visibility 当作权限票据。当前本地规则与结构化模型通道都不是通用事件理解器：共指、复杂时区、跨句事件、自动 merge、完整删除闭包、关系投影、重放、统计、生产 reader、多实例并发和故障注入验收仍未完成。
 
 `mode: "read"` 仍只是保留值，不开放读取能力。内部表、投影格式、抽取与审计 API 均可能变化，应用应保持默认 `off`，或仅将 `shadow` 用于受控检查。
+
+### 关键证据 shadow（实验性）
+
+默认关闭。创建 SDK 时设置 `features.keyEvidenceShadow: { enabled: true }`，用同一个 `UserMemory` 先调用 `recall()`，再把返回的原始 `packet` 交给 `user.recallKeyEvidenceShadow(packet)`。该方法只查看本次召回已经授权的原文来源，并在读取时重新校验可见性和撤回状态；不改变召回结果或排序，也不请求模型。
+
+- **默认（`strategy: "legacy"`）：** `recallKeyEvidenceShadow(packet)` 沿用 alpha.37 的前缀扫描、候选选择、排序与输出字段（`status`、`intent`、`evidence`、`coverage`、`budget`）。旧版 `covered` 只表示选中的引文符合当时的词面和信号门槛，并不代表答案或事实已得到语义确认。
+- **显式 `strategy: "enhanced"`：** 调用 `user.recallKeyEvidenceShadow(packet, { strategy: "enhanced" })` 才会开启分窗扫描、弱线索、更新标注和诊断。每次调用只执行所选策略，不会自动切换策略重扫，也不增加该策略的预算。
+- `evidence` 是满足证据门槛的原文；`weakEvidence` 是 `confidence: "low"` 的线索，带原文、来源和半开 UTF-16 偏移。弱线索可来自词面与值信号、同段相邻句，或仍通过当前安全门的兼容词法匹配。它只使用确定证据用完后的预算，不计入 `coverage.matched`；只有弱线索时为 `partial`，不是 `covered`。
+- 知识更新只作为证据标注返回。显式更新查询有足够的同主体、同字段、同计量口径前后值时，可在 `update.transitions` 中查看原文；不足或冲突时不要推断新值。弱线索不产生更新，任何结果都不会写回记忆或改写已有事实。
 
 ## 为什么需要 Nemos Memory
 

@@ -4,6 +4,7 @@
 // 嵌入式 SDK 实施简化（详见 README §「Spec 对齐度」）。
 
 import type { MemoryViewer, MemoryVisibility } from "./visibility.js";
+import type { ShadowStateReviewer } from "./real-world-event-state-review.js";
 
 export type {
   MemoryScopeKind,
@@ -1270,6 +1271,22 @@ export interface NemosConfig {
 
 export type RealWorldEventMode = "off" | "shadow" | "read";
 
+/** Extra alpha.38 occurrence review, run only on conflicts from opt-in shadow LLM extraction. */
+export type RealWorldEventStateReviewConfig =
+  | { mode: "off" }
+  | {
+    mode: "llm";
+    /** Defaults to the extraction provider (or the SDK LLM), in a separate request. */
+    provider?: LLMProvider;
+    /** Per-conflict timeout, 600ms by default and clamped to 25..2000ms. */
+    timeoutMs?: number;
+  }
+  | {
+    mode: "custom";
+    review: ShadowStateReviewer;
+    timeoutMs?: number;
+  };
+
 export interface RealWorldEventsConfig {
   /** Defaults to off. Alpha 29 exposes only an isolated shadow audit surface. */
   mode?: RealWorldEventMode;
@@ -1286,6 +1303,8 @@ export interface RealWorldEventsConfig {
     timeoutMs?: number;
     /** Sensitive memories stay local unless this is explicitly true. */
     allowSensitive?: boolean;
+    /** Off when omitted. Does not itself enable LLM extraction or sensitive access. */
+    stateReview?: RealWorldEventStateReviewConfig;
   };
   /** Alpha 32 identity gate and pair adjudication. Reuses the opt-in semanticExtraction LLM provider. */
   semanticIdentity?: {

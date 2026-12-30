@@ -2,12 +2,18 @@ import { createHash } from "node:crypto";
 import { canonicalJson } from "./claims.js";
 import { extractEventCandidates, type ExtractedEventCandidate } from "./real-world-event-alpha29.js";
 import {
+  GROUNDING_ALIAS_KEYS,
   canonicalPredicateKey,
   groundedOccurrenceState,
   makeGroundingAliases,
   type GroundedSubjectResolution,
 } from "./real-world-event-grounding.js";
 import { compareText, locateQuote, quoteCore, sourceQuote, stabilizeCandidates, type ExtractionEntry } from "./real-world-event-extraction-stability.js";
+import {
+  adjudicateShadowState, readShadowSourceState, type ShadowSourceState,
+  type ShadowStateReviewer, type ShadowStateReviewRequest,
+} from "./real-world-event-state-review.js";
+import { resolveEventTemporal, unknownEventTime } from "./real-world-event-temporal-semantics.js";
 import type {
   EventOccurrenceState,
   EventParticipant,
@@ -38,6 +44,18 @@ export interface SemanticEventExtractionOptions {
   timeoutMs?: number;
   allowSensitive?: boolean;
 }
+
+export interface TemporalShadowExtractionOptions extends SemanticEventExtractionOptions {
+  reviewState?: ShadowStateReviewer;
+  stateReviewTimeoutMs?: number;
+}
+
+type StateApproval = { state: Exclude<EventOccurrenceState, "unknown">; codes: string[] };
+const stateConflicts = new WeakMap<ExtractionEntry, {
+  request: ShadowStateReviewRequest;
+  source: ShadowSourceState;
+  accept: (approval: StateApproval) => ExtractionEntry;
+}>();
 
 interface Clause {
   text: string;
@@ -269,7 +287,7 @@ function subjectRelationGrounded(evidence: string, subject: RegExpExecArray, pre
   return /\bby\s*$/i.test(between) || /(?:由|被)\s*$/.test(between);
 }
 
-function rawShapeError(raw: RawSemanticCandidate): string | null {
+function rawShapeError(raw: RawSemanticCandidate, enhanced: boolean): string | null {
   if (!Array.isArray(raw.objects) && raw.objects !== undefined) return "objects_invalid";
   if (raw.objects?.some((value) => typeof value !== "string")) return "objects_invalid";
   if (raw.state !== undefined && !["completed", "planned", "cancelled", "negated", "unknown"].includes(raw.state)) {
@@ -280,7 +298,7 @@ function rawShapeError(raw: RawSemanticCandidate): string | null {
     return "quantity_invalid";
   }
   if (raw.time_text !== undefined && raw.time_text !== null) {
-    if (typeof raw.time_text !== "string" || !raw.time_text.trim()) return "time_invalid";
+    if (typeof raw.time_text !== "string" || (!enhanced && !raw.time_text.trim())) return "time_invalid";
   }
   return null;
 }
@@ -304,17 +322,27 @@ const actionClauseBoundaries = new RegExp([
   `${coordinator.source}(?=(?:${coordinatedTimeLead})?${coordinatedSubject.source}(?!(?:on|in|at|by|with|for|to|yesterday|today|tomorrow)\\b)[a-z])`,
   `[,，]\\s*(?=${coordinatedSubject.source}[a-z]+(?:ed|ing)\\b)`,
 ].join("|"), "gu");
+const sharedPastAction = /(?:[a-z]+ed|took|sent|went|made|wrote|built|bought|left|held|stood|sat|spoke|ate|slept|rose|fell|broke|found|kept|sold|wore)\b/;
+const relativeActionLead = /(?:[Ll]ast (?:night|week|month|year)|[Tt]his (?:morning|afternoon|evening)|[Aa]t (?:noon|dawn|dusk)|(?:\d{1,3}|[A-Za-z]+) days? ago)[^\S\r\n]*[,，]?[^\S\r\n]+/;
+const temporalActionBoundaries = new RegExp([
+  actionClauseBoundaries.source,
+  // Two coordinated actions can share a subject. Do not let the first action
+  // borrow an argument or time that follows the second action's verb.
+  `${coordinator.source}(?=(?:${relativeActionLead.source}(?:${coordinatedSubject.source})?)?${sharedPastAction.source})`,
+  /(?:\u5e76\u4e14|\u5e76|\u7136\u540e)(?=[\p{Script=Han}]{1,8}(?:\u4e86|\u8fc7))/u.source,
+].join("|"), "gu");
 const unboundCoordinatedTime = new RegExp(`${coordinator.source}(?=${coordinatedTimeLead})`, "iu");
 const leadingRangeStart = new RegExp(`\\bbetween\\s+${clauseTimeToken.source}\\s*$`, "iu");
 const leadingRangeEnd = new RegExp(`^${clauseTimeToken.source}(?=\\s|[,，])`, "iu");
 
-function actionClause(evidence: string, predicate: RegExpExecArray): { start: number; end: number } | null {
+function actionClause(evidence: string, predicate: RegExpExecArray, enhanced = false): { start: number; end: number } | null {
   const predicateEnd = predicate.index + predicate[0].length;
   let start = 0;
   let end = evidence.length;
-  for (const boundary of evidence.matchAll(actionClauseBoundaries)) {
+  for (const boundary of evidence.matchAll(enhanced ? temporalActionBoundaries : actionClauseBoundaries)) {
     const at = boundary.index;
     const next = at + boundary[0].length;
+    if (enhanced && boundary[0].trim() === "yet" && /\b(?:not|hadn['\u2019]t|hasn['\u2019]t)\s*$/iu.test(evidence.slice(start, at))) continue;
     // "between <time> and <time>, <subject>" has no action boundary at "and".
     if (boundary[0].trim() === "and" && leadingRangeEnd.test(evidence.slice(next))
       && leadingRangeStart.test(evidence.slice(start, at))) continue;
@@ -328,6 +356,16 @@ function actionClause(evidence: string, predicate: RegExpExecArray): { start: nu
       || /(?:^|[,，])\s*(?:[A-Z][a-z]+|[Ii]|[Ww]e|[Tt]hey|[Hh]e|[Ss]he)\s+[a-z]+(?:ed|ing)\b/u.test(evidence.slice(start, at)))) start = next;
   }
   return { start, end };
+}
+
+function isScheduleDestination(evidence: string, predicate: string, offset: number, timeQuote?: string): boolean {
+  if (!timeQuote) return false;
+  const quoteAt = evidence.indexOf(timeQuote);
+  const actionEnd = offset + predicate.length;
+  if (quoteAt < actionEnd || evidence.indexOf(timeQuote, quoteAt + 1) >= 0) return false;
+  const between = evidence.slice(actionEnd, quoteAt);
+  return (/^(?:rescheduled|postponed|deferred|moved)\b/iu.test(predicate) && /\b(?:for|to|until)\s*$/iu.test(between))
+    || (/^(?:\u6539|\u8c03|\u5ef6)(?:\u5230|\u81f3|\u671f\u81f3)$/u.test(predicate) && !between.trim());
 }
 
 function unanchoredLegacyTime(evidence: string, memory: Memory): EventTime {
@@ -378,11 +416,13 @@ function validateRaw(
   channel: "local" | "llm",
   index: number,
   historical = false,
+  enhanced = false,
+  approval?: StateApproval,
 ): ExtractionEntry {
   const reject = (code: string): { diagnostic: SemanticEventExtractionDiagnostic } => ({
     diagnostic: { channel, candidate_index: index, accepted: false, codes: [code], fragment: null },
   });
-  const shapeError = rawShapeError(raw);
+  const shapeError = rawShapeError(raw, enhanced);
   if (shapeError) return reject(shapeError);
   const trimmed = raw.evidence.trim();
   const localSpan = channel === "local" && raw.start !== undefined && raw.end !== undefined
@@ -410,7 +450,7 @@ function validateRaw(
   const predicateSurface = predicateMatch[0];
   const predicate = canonicalPredicateKey(predicateSurface);
   if (!predicate) return reject("predicate_invalid");
-  const clause = historical ? { start: 0, end: evidence.length } : actionClause(evidence, predicateMatch);
+  const clause = historical ? { start: 0, end: evidence.length } : actionClause(evidence, predicateMatch, enhanced);
   if (!clause) return reject("predicate_not_grounded");
   const actionEvidence = evidence.slice(clause.start, clause.end);
   const requestedSubject = raw.subject.trim();
@@ -439,6 +479,14 @@ function validateRaw(
   const objects = [...new Set(sortedObjects.map((match) => match![0]))];
   const groundedQuantity = quantityFromEvidence(evidence, raw.quantity);
   if (groundedQuantity === null) return reject("quantity_not_grounded");
+  const timeText = raw.time_text?.trim();
+  const requestedTime = timeText && (actionEvidence.includes(timeText) ? timeText : sourceQuote(actionEvidence, timeText)?.[0]);
+  const temporal = enhanced ? resolveEventTemporal(actionEvidence, memory, requestedTime || undefined) : undefined;
+  if (enhanced && ((timeText && !requestedTime) || !temporal?.recognizedRequest)) return reject("time_not_grounded");
+  if (temporal && isScheduleDestination(actionEvidence, predicateSurface, predicateMatch.index - clause.start, temporal.time.original_text)) {
+    temporal.time = unknownEventTime();
+    temporal.codes = ["time_unresolved", "time_schedule_destination"];
+  }
   // Read the immediate source prefix so a clipped model quote cannot erase negation.
   const predicateAt = span.start + predicateMatch.index;
   const prefix = memory.content.slice(Math.max(0, predicateAt - 32), predicateAt).split(/[\n。！？!?;；.,，]/u).at(-1)!;
@@ -446,14 +494,61 @@ function validateRaw(
   const stateEvidence = prefix.slice(earlierSurface < 0 ? 0 : earlierSurface + predicateSurface.length) + predicateSurface;
   const quotePrefix = evidence.slice(Math.max(0, predicateMatch.index - 32), predicateMatch.index);
   const stateInQuote = groundedOccurrenceState(quotePrefix + predicateSurface, predicateSurface);
-  if (groundedOccurrenceState(stateEvidence, predicateSurface) !== stateInQuote) return reject("state_not_in_quote");
-  const state = stateFromEvidence(stateEvidence, predicateSurface, raw.state, raw.negated);
+  if (!enhanced && groundedOccurrenceState(stateEvidence, predicateSurface) !== stateInQuote) return reject("state_not_in_quote");
+  let state = stateFromEvidence(stateEvidence, predicateSurface, raw.state, raw.negated);
+  let stateCodes: string[] = [];
+  if (enhanced) {
+    const request = { evidence: actionEvidence, predicate: predicateSurface, predicateOffset: predicateMatch.index - clause.start };
+    let original = readShadowSourceState(request);
+    const observedDay = /^\d{4}-\d{2}-\d{2}(?=T|$)/.exec(memory.created_at ?? "")?.[0];
+    // A dated historical report can state a completed occurrence in the simple present.
+    // The record timestamp only limits that reading; it never supplies an event date.
+    if (original.state === "unknown" && !original.blocked && observedDay
+      && temporal?.time.resolution === "explicit" && temporal.time.end
+      && temporal.time.end.slice(0, 10) <= observedDay && /^[a-z]+(?:s|es)$/i.test(predicateSurface)) {
+      original = { state: "completed", cue: predicateSurface };
+    }
+    const windowStart = Math.max(0, span.start - 256);
+    const window = memory.content.slice(windowStart, Math.min(memory.content.length, span.end + 256));
+    const sourceSite = { ...predicateMatch, index: predicateAt - windowStart } as RegExpExecArray;
+    const originalClause = actionClause(window, sourceSite, true);
+    const scopedSource = originalClause && readShadowSourceState({
+      evidence: window.slice(originalClause.start, originalClause.end),
+      predicate: predicateSurface,
+      predicateOffset: sourceSite.index - originalClause.start,
+    });
+    const audit = (code: string, codes: string[]): ExtractionEntry => ({
+      diagnostic: { channel, candidate_index: index, accepted: false, codes: [code, ...codes], fragment: span },
+    });
+    stateCodes = [`state_source_${original.state}`, `state_proposal_${raw.state ?? (raw.negated === true ? "negated" : "absent")}`];
+    if (original.blocked || scopedSource?.blocked) return audit("non_assertive_evidence", stateCodes);
+    if (sourceQuote(actionEvidence, predicateSurface, true, request.predicateOffset + predicateSurface.length)) {
+      return audit("predicate_not_unique_in_scope", stateCodes);
+    }
+    if (!scopedSource || (scopedSource.state !== "unknown" && scopedSource.state !== original.state)) {
+      return audit("state_not_in_quote", stateCodes);
+    }
+    if (original.state === "unknown") return audit("state_uncertain", stateCodes);
+    const conflict = (!!raw.state && raw.state !== "unknown" && raw.state !== original.state)
+      || (raw.negated !== undefined && raw.negated !== (original.state === "negated"));
+    if (conflict && approval?.state !== original.state) {
+      const rejected = audit("state_conflict", [...stateCodes, "state_review_required", "state_uncertain"]);
+      if (channel === "llm") stateConflicts.set(rejected, {
+        request,
+        source: original,
+        accept: (proof) => validateRaw(raw, memory, context, channel, index, historical, enhanced, proof),
+      });
+      return rejected;
+    }
+    stateCodes = approval?.codes ?? [...stateCodes, "state_review_not_needed"];
+    state = original.state;
+  }
   if (state === "unknown") return reject("state_conflict");
   const quantity = groundedQuantity;
-  const timeText = raw.time_text?.trim();
-  const requestedTime = timeText && (actionEvidence.includes(timeText) ? timeText : sourceQuote(actionEvidence, timeText)?.[0]);
-  if (raw.time_text && !requestedTime) return reject("time_not_grounded");
-  const { time, recognizedRequest, ambiguous } = extractGroundedTime(actionEvidence, memory, requestedTime);
+  if (!enhanced && raw.time_text && !requestedTime) return reject("time_not_grounded");
+  const { time, recognizedRequest, ambiguous, codes: timeCodes } = temporal
+    ? { ...temporal, ambiguous: false }
+    : { ...extractGroundedTime(actionEvidence, memory, requestedTime), codes: [] as string[] };
   if (!recognizedRequest) return reject("time_not_grounded");
   const actor = subjectResolution === "explicit"
     ? participant(subject, "actor", context, memory)
@@ -497,14 +592,17 @@ function validateRaw(
   };
   return {
     candidate,
-    ...(historical ? {} : {
+    ...(historical || approval ? {} : {
       revalidate: ({ start, end }: SemanticEventCandidate["fragment"]) => validateRaw({
         ...raw, evidence: memory.content.slice(start, end), start, end,
-      }, memory, context, channel, index),
+      }, memory, context, channel, index, historical, enhanced),
     }),
     diagnostic: {
       channel, candidate_index: index, accepted: true,
-      codes: [(!historical && ambiguous) || (requestedTime && !time.start) ? "time_unresolved" : "accepted"], fragment: span,
+      codes: [...new Set([
+        (!historical && ambiguous) || (requestedTime && !time.start) || timeCodes.includes("time_unresolved") ? "time_unresolved" : "accepted",
+        ...stateCodes, ...timeCodes,
+      ])], fragment: span,
     },
   };
 }
@@ -680,8 +778,8 @@ export function semanticObservationFragment(candidate: SemanticEventCandidate): 
   return observationFragments.get(candidate) ?? candidate.fragment;
 }
 
-function materialize(entries: ExtractionEntry[], historical: boolean): SemanticEventExtractionResult {
-  const { selected, diagnostics } = stabilizeCandidates(entries, historical);
+function materialize(entries: ExtractionEntry[], historical: boolean, enhanced: boolean): SemanticEventExtractionResult {
+  const { selected, diagnostics } = stabilizeCandidates(entries, historical, enhanced);
   const candidates = selected.flatMap(({ candidate, legacy, observationFragment }) => {
     const expanded = candidate.quantity <= 1 || candidate.occurrenceState === "negated" ? [candidate]
       : Array.from({ length: candidate.quantity }, (_, index) => ({
@@ -703,6 +801,15 @@ export async function extractSemanticEventCandidates(
   return extractCandidates(memory, context, options, false);
 }
 
+/** Opt-in alpha.38 extraction surface for shadow observers and offline replay. */
+export async function extractTemporalShadowEventCandidates(
+  memory: Memory,
+  context: SemanticEventExtractionContext,
+  options: TemporalShadowExtractionOptions = {},
+): Promise<SemanticEventExtractionResult> {
+  return extractCandidates(memory, context, options, false, true);
+}
+
 /** Observer-only compatibility path for rows written before extraction diagnostics were versioned. */
 export async function replayPreOverlapEventCandidates(
   memory: Memory,
@@ -715,8 +822,9 @@ export async function replayPreOverlapEventCandidates(
 async function extractCandidates(
   memory: Memory,
   context: SemanticEventExtractionContext,
-  options: SemanticEventExtractionOptions,
+  options: TemporalShadowExtractionOptions,
   historical: boolean,
+  enhanced = false,
 ): Promise<SemanticEventExtractionResult> {
   assertAuthorizedContext(memory, context);
   if (memory.layer !== "archival") return { candidates: [], diagnostics: [] };
@@ -728,11 +836,38 @@ async function extractCandidates(
     if (nonAssertive(evidence, historical) || questionSuffix(memory.content, end)) continue;
     const quantity = quantityFromEvidence(evidence);
     if (quantity === null) continue;
-    legacy.set(start, fromLegacy(extracted, memory, context, quantity, historical));
+    const entry = fromLegacy(extracted, memory, context, quantity, historical);
+    if (enhanced && entry.candidate) {
+      const surface = entry.candidate.aliases[GROUNDING_ALIAS_KEYS.predicateSurface]?.[0];
+      const site = surface && sourceQuote(evidence, surface, true);
+      const clause = site && actionClause(evidence, site, true);
+      const bounded = clause ? evidence.slice(clause.start, clause.end) : evidence;
+      const original = readShadowSourceState({
+        evidence: bounded, predicate: site ? site[0] : "", predicateOffset: site && clause ? site.index - clause.start : 0,
+      });
+      // Legacy taxonomy can classify nouns. Preserve an action split from its category only
+      // with a stated occurrence or a lexical operator that supports the legacy state.
+      const supportedFallback = entry.candidate.occurrenceState === "completed"
+        ? /\b(?:checked in|spoke with|went|went to|arrived|attended|visited|flew|traveled)\b|(?:\u53bb|\u5230|\u53c2\u52a0|\u6267\u884c|\u8054\u7cfb)(?:\u4e86|\u8fc7)/iu.test(bounded)
+        : entry.candidate.occurrenceState === "planned"
+          ? /\b(?:plan(?:ned|s)?|intend(?:ed|s)?|will|going to|scheduled|booked)\b|\u8ba1\u5212|\u6253\u7b97|\u51c6\u5907|\u9884\u7ea6/iu.test(bounded)
+          : entry.candidate.occurrenceState === "negated"
+            ? /\b(?:did not|didn't|never|no longer)\b|\u6ca1\u6709|\u672a|\u4ece\u672a/iu.test(bounded)
+            : /\b(?:cancel(?:led|ed)?|called off)\b|\u53d6\u6d88|\u64a4\u9500|\u4f5c\u5e9f/iu.test(bounded);
+      if (original.blocked || (original.state === "unknown" ? !supportedFallback : original.state !== entry.candidate.occurrenceState)) {
+        legacy.set(start, { diagnostic: {
+          channel: "local", candidate_index: -1, fragment: entry.candidate.fragment, accepted: false,
+          codes: [original.blocked ? "non_assertive_evidence" : "state_uncertain", `state_source_${original.state}`, "state_legacy_unconfirmed"],
+        } });
+        continue;
+      }
+      if (clause) entry.candidate.time = resolveEventTemporal(bounded, memory).time;
+    }
+    legacy.set(start, entry);
   }
   const localEntries: ExtractionEntry[] = [
     ...legacy.values(),
-    ...localOpenCandidates(memory).map((candidate, index) => validateRaw(candidate, memory, context, "local", index, historical)),
+    ...localOpenCandidates(memory).map((candidate, index) => validateRaw(candidate, memory, context, "local", index, historical, enhanced)),
   ];
   const sensitiveBlocked = memory.sensitive === true && options.provider !== undefined && options.allowSensitive !== true;
   const provider = sensitiveBlocked ? undefined : options.provider;
@@ -740,7 +875,7 @@ async function extractCandidates(
     diagnostic: { channel: "llm", candidate_index: -1, accepted: false, codes: ["sensitive_external_blocked"], fragment: null },
   });
   if (!provider) {
-    return materialize(localEntries, historical);
+    return materialize(localEntries, historical, enhanced);
   }
   let llmRaw: unknown[];
   try {
@@ -759,10 +894,35 @@ async function extractCandidates(
         codes: ["channel_failure"],
         fragment: null,
       },
-    }], historical);
+    }], historical, enhanced);
   }
   const llmChecked: ExtractionEntry[] = llmRaw.map((candidate, index) => isRawCandidate(candidate)
-    ? validateRaw(candidate, memory, context, "llm", index, historical)
+    ? validateRaw(candidate, memory, context, "llm", index, historical, enhanced)
     : { diagnostic: { channel: "llm", candidate_index: index, accepted: false, codes: ["candidate_invalid"], fragment: null } });
-  return materialize([...localEntries, ...llmChecked], historical);
+  if (enhanced) {
+    let budget = 2;
+    const conflicts = llmChecked.flatMap((entry, index) => {
+      const pending = stateConflicts.get(entry);
+      return pending ? [{ index, pending, entry }] : [];
+    }).sort((a, b) => compareText(canonicalJson(a.pending.request), canonicalJson(b.pending.request))
+      || compareText(canonicalJson(a.entry.diagnostic?.codes ?? []), canonicalJson(b.entry.diagnostic?.codes ?? [])));
+    for (const { index, pending, entry } of conflicts) {
+      const diagnostic = entry.diagnostic!;
+      const codes = diagnostic.codes.filter((code) => code !== "state_review_required");
+      if (!options.reviewState || budget === 0) {
+        diagnostic.codes = [...codes, options.reviewState ? "state_review_budget_exhausted" : "state_review_unavailable"];
+        continue;
+      }
+      budget--;
+      const verdict = await adjudicateShadowState(options.reviewState, pending.request, pending.source, options.stateReviewTimeoutMs);
+      if (verdict.state) {
+        llmChecked[index] = pending.accept({ state: verdict.state, codes: [
+          ...codes.filter((code) => code !== "state_uncertain"), verdict.code,
+        ] });
+      } else {
+        diagnostic.codes = [...codes, verdict.code];
+      }
+    }
+  }
+  return materialize([...localEntries, ...llmChecked], historical, enhanced);
 }

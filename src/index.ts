@@ -16,6 +16,7 @@ export { SqliteStorage, InMemoryStorage } from "./storage.js";
 // 公开类
 export { Nemos } from "./nemos.js";
 export { UserMemory } from "./user-memory.js";
+export type { ShadowStateReviewer, ShadowStateReviewRequest } from "./real-world-event-state-review.js";
 export type {
   KeyEvidenceShadowFragment,
   KeyEvidenceShadowIntent,

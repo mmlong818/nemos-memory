@@ -27,11 +27,14 @@ import {
 import {
   REAL_WORLD_EVENT_ALPHA30_VERSION,
   extractSemanticEventCandidates,
+  extractTemporalShadowEventCandidates,
   replayPreOverlapEventCandidates,
   semanticObservationFragment,
   type SemanticEventExtractionOptions,
+  type TemporalShadowExtractionOptions,
 } from "./real-world-event-alpha30.js";
 import { replayAlpha36EventCandidates } from "./real-world-event-alpha36-replay.js";
+import { makeShadowStateReviewer } from "./real-world-event-state-review.js";
 import { compareText } from "./real-world-event-extraction-stability.js";
 import {
   type SemanticIdentityPairSide,
@@ -50,7 +53,7 @@ import {
   adjudicateEventRelations,
 } from "./real-world-event-alpha34.js";
 import { nowIso } from "./utils/id.js";
-import { visibilityKey } from "./visibility.js";
+import { canView, visibilityKey } from "./visibility.js";
 import { observeStatementShadow } from "./statement-shadow-audit.js";
 import { resolveStatementReviewPolicy, StatementReviewWorker } from "./statement-review-worker.js";
 
@@ -60,6 +63,7 @@ export const DEFAULT_REAL_WORLD_EVENT_RESOLVER_VERSION = "identity-shadow-v2";
 
 const MAX_RELATION_PAIRS_PER_WRITE = 4;
 const SEMANTIC_EXTRACTION_FORMAT = "overlap-v2";
+const TEMPORAL_EXTRACTION_FORMAT = "temporal-v1";
 const HISTORICAL_OBSERVATION_SCAN_LIMIT = 500;
 
 type HistoricalContract = "pre-overlap" | "alpha36";
@@ -136,15 +140,31 @@ export class RealWorldEventShadowObserver {
   private readonly audit: RealWorldEventShadowAudit;
   private readonly config: NemosConfig;
   private readonly statementWorker?: StatementReviewWorker;
+  private readonly stateReview?: Pick<TemporalShadowExtractionOptions, "reviewState" | "stateReviewTimeoutMs">;
 
   constructor(
     private readonly storage: Storage,
     config: NemosConfig,
     private readonly llm: LLMProvider,
     private readonly log: (level: LogLevel, msg: string, meta?: Record<string, unknown>) => void,
+    internalStateReview?: Pick<TemporalShadowExtractionOptions, "reviewState" | "stateReviewTimeoutMs">,
   ) {
     this.config = config;
     this.mode = resolveRealWorldEventMode(config);
+    const extraction = config.features?.realWorldEvents?.semanticExtraction;
+    const review = extraction?.stateReview;
+    if (this.mode === "shadow" && extraction?.mode === "llm") {
+      if (review?.mode === "llm") {
+        this.stateReview = {
+          reviewState: makeShadowStateReviewer(review.provider ?? extraction.provider ?? llm),
+          stateReviewTimeoutMs: review.timeoutMs,
+        };
+      } else if (review?.mode === "custom") {
+        this.stateReview = { reviewState: review.review, stateReviewTimeoutMs: review.timeoutMs };
+      } else if (!review) {
+        this.stateReview = internalStateReview;
+      }
+    }
     this.resolverVersion = config.features?.realWorldEvents?.resolverVersion
       ?? DEFAULT_REAL_WORLD_EVENT_RESOLVER_VERSION;
     const statements = config.features?.realWorldEvents?.semanticStatements;
@@ -223,6 +243,40 @@ export class RealWorldEventShadowObserver {
     return this.observeEventSource(tenantId, userId, memory, evidence);
   }
 
+  private assertLiveEventSource(access: ReturnType<typeof trustedAccessForMemory>, memory: Memory): void {
+    const live = this.storage.get(access.tenantId, access.userId, memory.layer, memory.id);
+    if (!live || live.content !== memory.content || live.scope !== access.spaceId || live.archival_ref !== memory.archival_ref
+      || visibilityKey(live, access.userId) !== access.visibilityKey || !canView(live.visibility, access.viewer)
+      || live.invalid_at != null || live.expired_at != null || (live.belief_state && live.belief_state !== "active")
+      || this.storage.isStatementSourceRetracted(access.tenantId, access.userId, memory.id)
+      || (live.archival_ref && live.archival_ref !== live.id
+        && this.storage.isStatementSourceRetracted(access.tenantId, access.userId, live.archival_ref))) {
+      throw new Error("[nemos real-world-events] repair refused: archival source is unavailable, changed or retracted");
+    }
+  }
+
+  private liveEventProvider(
+    access: ReturnType<typeof trustedAccessForMemory>, memory: Memory, provider: LLMProvider,
+  ): LLMProvider {
+    return {
+      name: provider.name,
+      modelId: provider.modelId,
+      chat: (...args) => {
+        this.assertLiveEventSource(access, memory);
+        return provider.chat(...args);
+      },
+    };
+  }
+
+  private writeLiveEventSource<T>(
+    access: ReturnType<typeof trustedAccessForMemory>, memory: Memory, write: () => T,
+  ): T {
+    return this.storage.transaction(() => {
+      this.assertLiveEventSource(access, memory);
+      return write();
+    });
+  }
+
   private async observeEventSource(tenantId: string, userId: string, memory: Memory, repair?: {
     contract: HistoricalContract;
     response: string;
@@ -241,18 +295,16 @@ export class RealWorldEventShadowObserver {
       const createdAt = memory.created_at;
       const partition = visibilityKey(memory, userId);
       const access = trustedAccessForMemory(tenantId, userId, memory);
-      if (memory.layer === "archival") {
-        const live = this.storage.get(tenantId, userId, "archival", memory.id);
-        if (!live || live.content !== memory.content || live.scope !== memory.scope
-          || visibilityKey(live, userId) !== partition || live.invalid_at != null || live.expired_at != null
-          || (live.belief_state && live.belief_state !== "active")
-          || this.storage.isStatementSourceRetracted(tenantId, userId, memory.id)) {
-          throw new Error("[nemos real-world-events] repair refused: archival source is unavailable, changed or retracted");
-        }
-      }
+      this.assertLiveEventSource(access, memory);
       const existing = this.storage.getRealWorldObservation(access, observationId);
       const existingOperation = existing ? this.storage.getRealWorldEventOperation(access, operationId) : null;
       const unversioned = !!existing && existingOperation?.payload_json == null;
+      const storedFormat: unknown = existingOperation?.payload_json == null
+        ? undefined : (JSON.parse(existingOperation.payload_json) as { semantic_extraction_format?: unknown })?.semantic_extraction_format;
+      if (existing && !unversioned && storedFormat !== SEMANTIC_EXTRACTION_FORMAT && storedFormat !== TEMPORAL_EXTRACTION_FORMAT) {
+        throw new Error("[nemos real-world-events] idempotency key payload conflict");
+      }
+      const format = storedFormat === SEMANTIC_EXTRACTION_FORMAT ? SEMANTIC_EXTRACTION_FORMAT : TEMPORAL_EXTRACTION_FORMAT;
       if (repair && !unversioned) throw new Error("[nemos real-world-events] no unversioned source to repair");
       // Recompute the prior extraction contract rather than accepting a different payload or
       // migrating existing projection keys during ordinary source replay.
@@ -260,7 +312,8 @@ export class RealWorldEventShadowObserver {
         tenantId, userId, spaceId: memory.scope, visibilityKey: partition,
       };
       const options = {
-        ...(semanticConfig?.mode === "llm" ? { provider: semanticConfig.provider ?? this.llm } : {}),
+        ...(semanticConfig?.mode === "llm"
+          ? { provider: this.liveEventProvider(access, memory, semanticConfig.provider ?? this.llm) } : {}),
         timeoutMs: semanticConfig?.timeoutMs,
         allowSensitive: semanticConfig?.allowSensitive,
       };
@@ -311,7 +364,18 @@ export class RealWorldEventShadowObserver {
           recovery = chosen;
         }
       } else {
-        extraction = await extractSemanticEventCandidates(memory, context, options);
+        const reviewState = this.stateReview?.reviewState;
+        const reviewOptions: TemporalShadowExtractionOptions = reviewState ? {
+          ...options,
+          stateReviewTimeoutMs: this.stateReview?.stateReviewTimeoutMs,
+          reviewState: (request, signal) => {
+            this.assertLiveEventSource(access, memory);
+            return reviewState(request, signal);
+          },
+        } : options;
+        extraction = format === SEMANTIC_EXTRACTION_FORMAT
+          ? await extractSemanticEventCandidates(memory, context, options)
+          : await extractTemporalShadowEventCandidates(memory, context, reviewOptions);
       }
       let diagnostics = canonicalSourceDiagnostics(extraction.diagnostics);
       if (diagnostics.some(isModelCandidateDiagnostic)) {
@@ -368,14 +432,14 @@ export class RealWorldEventShadowObserver {
         created_at: createdAt,
         ...(candidateManifest !== undefined
           ? { payload_json: canonicalJson({
-            semantic_extraction_format: SEMANTIC_EXTRACTION_FORMAT,
+            semantic_extraction_format: format,
             candidate_manifest_sha256: candidateManifest,
           }) }
           : {}),
       };
       if (recovery) {
         const plan = recovery;
-        return this.storage.transaction(() => {
+        return this.writeLiveEventSource(access, memory, () => {
           const live = this.storage.get(tenantId, userId, "archival", memory.id);
           if (!live || live.content !== memory.content || live.archival_ref !== memory.archival_ref
             || live.event_at !== memory.event_at || live.valid_at !== memory.valid_at
@@ -393,7 +457,7 @@ export class RealWorldEventShadowObserver {
           return plan.writes.length - plan.prefix;
         });
       }
-      this.storage.insertRealWorldObservation(observation, operation);
+      this.writeLiveEventSource(access, memory, () => this.storage.insertRealWorldObservation(observation, operation));
       // Historical candidates and operations were already compared in full. Do not
       // re-run identity or relation work for a set proven identical to the stored one.
       if (!unversioned) await this.observeCandidates(tenantId, userId, memory, extraction.candidates);
@@ -510,6 +574,9 @@ export class RealWorldEventShadowObserver {
     const extractionConfig = this.config.features?.realWorldEvents?.semanticExtraction;
     const identityActive = identityConfig?.mode === "diagnostic" || identityConfig?.mode === "llm";
     const identityModelEnabled = identityConfig?.mode === "llm" && extractionConfig?.mode === "llm";
+    const outbound = identityModelEnabled || relationConfig?.mode === "llm"
+      ? this.liveEventProvider(access, memory, extractionConfig?.provider ?? this.llm) : undefined;
+    const relationProvider = relationConfig?.mode === "llm" ? outbound : undefined;
     let identityBudget = identityModelEnabled
       ? Math.max(0, Math.min(4, Math.floor(identityConfig.maxPairsPerWrite ?? 1)))
       : 0;
@@ -521,7 +588,7 @@ export class RealWorldEventShadowObserver {
       const event = buildCandidateEvent(observation, candidate, eventSeq, this.resolverVersion);
       const existingEvents = this.storage.listRealWorldEvents(access);
       if (candidate.occurrenceState === "negated") {
-        this.storage.insertRealWorldObservation(observation, operation);
+        this.writeLiveEventSource(access, memory, () => this.storage.insertRealWorldObservation(observation, operation));
         const relationResult = await this.observeRelations(
           access,
           memory,
@@ -529,7 +596,7 @@ export class RealWorldEventShadowObserver {
           event,
           existingEvents,
           relationBudget,
-          relationConfig?.mode === "llm" ? extractionConfig?.provider ?? this.llm : undefined,
+          relationProvider,
           relationConfig?.timeoutMs,
           extractionConfig?.allowSensitive,
         );
@@ -548,7 +615,7 @@ export class RealWorldEventShadowObserver {
           existingEvents,
           assessments,
           identityBudget,
-          identityModelEnabled ? extractionConfig?.provider ?? this.llm : undefined,
+          identityModelEnabled ? outbound : undefined,
           identityConfig.mode === "llm" ? "adjudicate" : "diagnostic",
           identityConfig?.timeoutMs,
           extractionConfig?.allowSensitive,
@@ -556,7 +623,7 @@ export class RealWorldEventShadowObserver {
         assessments = result.assessments;
         identityBudget -= result.modelCalls;
       }
-      this.storage.insertRealWorldEventCandidate({
+      this.writeLiveEventSource(access, memory, () => this.storage.insertRealWorldEventCandidate({
         observation,
         operation,
         event,
@@ -571,7 +638,7 @@ export class RealWorldEventShadowObserver {
         },
         assessments,
         expected_event_revision: null,
-      });
+      }));
       const relationResult = await this.observeRelations(
         access,
         memory,
@@ -579,7 +646,7 @@ export class RealWorldEventShadowObserver {
         event,
         existingEvents,
         relationBudget,
-        relationConfig?.mode === "llm" ? extractionConfig?.provider ?? this.llm : undefined,
+        relationProvider,
         relationConfig?.timeoutMs,
         extractionConfig?.allowSensitive,
       );
@@ -620,7 +687,7 @@ export class RealWorldEventShadowObserver {
       if (useAdjudicator) modelCalls += 1;
       const audit = buildEventRelationAudit(pair, derivation, observation.created_at);
       if (audit) {
-        this.storage.insertRealWorldEventRelation(useAdjudicator ? {
+        this.writeLiveEventSource(access, memory, () => this.storage.insertRealWorldEventRelation(useAdjudicator ? {
           ...audit,
           id: `rwr:${digest({
             left_event_id: audit.left_event_id,
@@ -634,7 +701,7 @@ export class RealWorldEventShadowObserver {
             resolver_version: REAL_WORLD_EVENT_ALPHA34_VERSION,
           })}`,
           resolver_version: REAL_WORLD_EVENT_ALPHA34_VERSION,
-        } : audit);
+        } : audit));
       }
     }
     return { modelCalls };
@@ -693,7 +760,8 @@ export class RealWorldEventShadowObserver {
     let modelCalls = 0;
     const resolved: EventIdentityAssessment[] = [];
     for (const assessment of assessments) {
-      if (assessment.decision !== "possible") {
+      // An authorization exclusion needs no source lookup or semantic review.
+      if (assessment.reasons.includes("partition_mismatch")) {
         resolved.push(assessment);
         continue;
       }
@@ -703,10 +771,18 @@ export class RealWorldEventShadowObserver {
       const existing = byId.get(existingId);
       const existingSide = existing ? this.identitySideForEvent(access, existing) : null;
       if (!existingSide) {
-        resolved.push(assessment);
+        resolved.push({
+          ...assessment,
+          decision: "possible",
+          score: assessment.decision === "possible" ? assessment.score : 0,
+          reasons: [...assessment.reasons, "insufficient_identity_source"],
+          resolver_version: `${assessment.resolver_version}+${REAL_WORLD_EVENT_ALPHA32_VERSION}`,
+        });
         continue;
       }
-      const effectiveMode: SemanticIdentityAdjudicationMode = mode === "adjudicate" && modelCalls < budget
+      // Recheck coarse same/distinct locally without expanding the existing provider budget or eligibility.
+      const effectiveMode: SemanticIdentityAdjudicationMode = assessment.decision === "possible"
+        && mode === "adjudicate" && modelCalls < budget
         ? "adjudicate"
         : "diagnostic";
       const result = await adjudicateSemanticIdentityPairWithDiagnostics({
