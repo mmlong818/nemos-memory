@@ -61,6 +61,19 @@ export {
   adjudicateEventRelations,
   type EventRelationAdjudicationOptions,
 } from "./real-world-event-alpha34.js";
+export {
+  analyzeStatementShadow,
+  type StatementAnalysis,
+  type StatementLink,
+  type StatementShadowDiagnostics,
+  type StatementShadowOptions,
+  type StatementSource,
+} from "./statement-shadow.js";
+export {
+  STATEMENT_SHADOW_VERSION,
+  type StatementAnalysisAudit,
+  type StatementAnalysisFilter,
+} from "./statement-shadow-audit.js";
 
 // v0.8：五层可见性辅助函数
 export {

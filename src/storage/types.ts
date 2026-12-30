@@ -35,6 +35,7 @@ import type {
   RealWorldEventOperation,
   RecallTimeRange,
 } from "../types.js";
+import type { StatementAnalysisFilter, StoredStatementAnalysis } from "../statement-shadow-audit.js";
 
 /** v0.5：前瞻条目可变字段（reflect 修正 / 命中更新）。 */
 /** v0.8：故事线列表查询条件；全部可选，默认按最近活跃倒序取 50 条。 */
@@ -180,7 +181,24 @@ export interface EmbeddingMetadata {
   dim: number;
 }
 
+export interface PriorStatementSource {
+  memory: Memory;
+  eventSeq: number;
+}
+
 export interface Storage {
+  listPriorStatementSources(
+    tenantId: string, userId: string, spaceId: string, conversationId: string,
+    beforeSeq: number, limit: number,
+  ): PriorStatementSource[];
+  isStatementSourceRetracted(tenantId: string, userId: string, sourceId: string): boolean;
+  hasStatementAnalysis(tenantId: string, userId: string, sourceId: string, version: string): boolean;
+  insertStatementAnalysis(record: StoredStatementAnalysis): void;
+  listStatementAnalysisRecords(
+    access: RealWorldObservationAccess,
+    filter: StatementAnalysisFilter,
+    limit: number,
+  ): StoredStatementAnalysis[];
   /**
    * 在单个事务里执行 fn（fn 必须是同步的——SQLite 事务不能跨 await）。
    * 抛异常时整体回滚；支持嵌套（内层走 savepoint）。

@@ -44,6 +44,7 @@ import type {
   IdentityMemoryStateChangeInput,
   IngestQueueRow,
   ProspectivePatch,
+  PriorStatementSource,
   SearchFilter,
   Storage,
   StorageNamespace,
@@ -56,6 +57,7 @@ import { nowIso } from "../utils/id.js";
 import { ensureMemoryQualityMetadata } from "../salience.js";
 import { memorySearchTokens } from "../memory-text.js";
 import { parseMemoryTimestamp } from "../memory-time.js";
+import type { StatementAnalysisFilter, StoredStatementAnalysis } from "../statement-shadow-audit.js";
 
 function realWorldReadLimit(value: number | undefined): number {
   return Math.max(1, Math.min(500, Number.isInteger(value) ? value! : 200));
@@ -109,6 +111,53 @@ export class InMemoryStorage implements Storage {
   private readonly realWorldEventMemberships = new Map<string, RealWorldEventMembership>();
   private readonly realWorldEventIdentityAssessments = new Map<string, EventIdentityAssessment>();
   private readonly realWorldEventRelations = new Map<string, EventRelationAudit>();
+  private readonly statementAnalyses = new Map<string, StoredStatementAnalysis>();
+  private readonly statementRevocations = new Set<string>();
+
+  listPriorStatementSources(
+    tenantId: string, userId: string, spaceId: string, conversationId: string,
+    beforeSeq: number, limit: number,
+  ): PriorStatementSource[] {
+    const events = [...this.eventMetadata.values()]
+      .filter((event) => event.tenant_id === tenantId && event.user_id === userId
+        && event.space_id === spaceId && event.event_seq < beforeSeq && event.generation === 0)
+      .sort((left, right) => right.event_seq - left.event_seq);
+    const sources: PriorStatementSource[] = [];
+    for (const event of events) {
+      const memory = this.get(tenantId, userId, "archival", event.event_id);
+      if (memory?.source.conversation_id !== conversationId || memory.sensitive
+        || this.isStatementSourceRetracted(tenantId, userId, memory.id)) continue;
+      sources.push({ memory, eventSeq: event.event_seq });
+      if (sources.length === limit) break;
+    }
+    return sources;
+  }
+
+  isStatementSourceRetracted(tenantId: string, userId: string, sourceId: string): boolean {
+    return this.statementRevocations.has(JSON.stringify([tenantId, userId, sourceId]));
+  }
+
+  hasStatementAnalysis(tenantId: string, userId: string, sourceId: string, version: string): boolean {
+    return this.statementAnalyses.has(JSON.stringify([tenantId, userId, sourceId, version]));
+  }
+
+  insertStatementAnalysis(record: StoredStatementAnalysis): void {
+    const key = JSON.stringify([record.tenantId, record.userId, record.sourceId, record.version]);
+    if (!this.statementAnalyses.has(key)) this.statementAnalyses.set(key, structuredClone(record));
+  }
+
+  listStatementAnalysisRecords(
+    access: RealWorldObservationAccess, filter: StatementAnalysisFilter, limit: number,
+  ): StoredStatementAnalysis[] {
+    return [...this.statementAnalyses.values()]
+      .filter((row) => row.tenantId === access.tenantId && row.userId === access.userId
+        && row.spaceId === access.spaceId && row.visibilityKey === access.visibilityKey
+        && (filter.sourceId === undefined || row.sourceId === filter.sourceId)
+        && (filter.conversationId === undefined || row.conversationId === filter.conversationId))
+      .sort((left, right) => right.eventSeq - left.eventSeq || left.version.localeCompare(right.version))
+      .slice(0, limit)
+      .map((row) => structuredClone(row));
+  }
 
   private key(t: string, u: string, layer: Layer, id: string): string {
     return `${t}|${u}|${layer}|${id}`;
@@ -562,6 +611,9 @@ export class InMemoryStorage implements Storage {
     retractedAt: string,
     resolverVersion: string,
   ): number {
+    if (this.get(tenantId, userId, "archival", sourceMemoryId)) {
+      this.statementRevocations.add(JSON.stringify([tenantId, userId, sourceMemoryId]));
+    }
     let changed = 0;
     for (const observation of this.realWorldObservations.values()) {
       if (

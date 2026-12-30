@@ -783,6 +783,18 @@ function applyV05Migrations(db: Database.Database): void {
   // Alpha 28 real-world event layer. These tables are independent from the
   // five memory layers and are inert while the feature mode is off.
   db.exec(`
+    CREATE TABLE IF NOT EXISTS nemos_statement_analyses (
+      tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, source_id TEXT NOT NULL,
+      version TEXT NOT NULL, space_id TEXT NOT NULL, visibility_key TEXT NOT NULL,
+      conversation_id TEXT NOT NULL, event_seq INTEGER NOT NULL, analysis_json TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, source_id, version)
+    );
+    CREATE INDEX IF NOT EXISTS idx_statement_analysis_partition
+      ON nemos_statement_analyses(tenant_id, user_id, space_id, visibility_key, event_seq DESC);
+    CREATE TABLE IF NOT EXISTS nemos_statement_revocations (
+      tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, source_id TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, user_id, source_id)
+    );
     CREATE TABLE IF NOT EXISTS real_world_observations (
       id TEXT NOT NULL,
       tenant_id TEXT NOT NULL,

@@ -42,6 +42,7 @@ import {
 } from "./real-world-event-alpha34.js";
 import { nowIso } from "./utils/id.js";
 import { visibilityKey } from "./visibility.js";
+import { observeStatementShadow } from "./statement-shadow-audit.js";
 
 export const REAL_WORLD_EVENT_SCHEMA_VERSION = 1;
 export const REAL_WORLD_EVENT_EXTRACTOR_VERSION = "0.7.5-alpha.28";
@@ -90,7 +91,9 @@ export class RealWorldEventShadowObserver {
     this.mode = resolveRealWorldEventMode(config);
     this.resolverVersion = config.features?.realWorldEvents?.resolverVersion
       ?? DEFAULT_REAL_WORLD_EVENT_RESOLVER_VERSION;
-    this.audit = new RealWorldEventShadowAudit(storage, this.resolverVersion);
+    const statementMode = config.features?.realWorldEvents?.semanticStatements?.mode;
+    this.audit = new RealWorldEventShadowAudit(storage, this.resolverVersion,
+      statementMode === "local" || statementMode === "llm");
   }
 
   auditSurface(): RealWorldEventShadowAudit {
@@ -100,8 +103,25 @@ export class RealWorldEventShadowObserver {
     return this.audit;
   }
 
+  private warnShadow(message: string, meta?: Record<string, unknown>): void {
+    try {
+      this.log("warn", message, meta);
+    } catch {
+      // A caller-supplied logger must not fail an already committed write.
+    }
+  }
+
   async observeCommitted(tenantId: string, userId: string, memory: Memory): Promise<void> {
     if (this.mode !== "shadow") return;
+    const statements = this.config.features?.realWorldEvents?.semanticStatements;
+    if (memory.layer === "archival" && statements && statements.mode !== "off") {
+      try {
+        await observeStatementShadow(this.storage, trustedAccessForMemory(tenantId, userId, memory),
+          memory, statements, this.llm);
+      } catch {
+        this.warnShadow("[nemos statement-shadow] analysis failed");
+      }
+    }
     try {
       const semanticConfig = this.config.features?.realWorldEvents?.semanticExtraction;
       const extraction = await extractSemanticEventCandidates(memory, {
@@ -167,7 +187,7 @@ export class RealWorldEventShadowObserver {
       this.storage.insertRealWorldObservation(observation, operation);
       await this.observeCandidates(tenantId, userId, memory, extraction.candidates);
     } catch (error) {
-      this.log("warn", "[nemos real-world-events] shadow observation failed", {
+      this.warnShadow("[nemos real-world-events] shadow observation failed", {
         err: error instanceof Error ? error.message : String(error),
       });
     }
@@ -471,7 +491,7 @@ export class RealWorldEventShadowObserver {
         this.resolverVersion,
       );
     } catch (error) {
-      this.log("warn", "[nemos real-world-events] shadow retraction failed", {
+      this.warnShadow("[nemos real-world-events] shadow retraction failed", {
         err: error instanceof Error ? error.message : String(error),
       });
     }
@@ -486,7 +506,7 @@ export class RealWorldEventShadowObserver {
         this.resolverVersion,
       );
     } catch (error) {
-      this.log("warn", "[nemos real-world-events] shadow reconciliation failed", {
+      this.warnShadow("[nemos real-world-events] shadow reconciliation failed", {
         err: error instanceof Error ? error.message : String(error),
       });
     }

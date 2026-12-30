@@ -18,6 +18,8 @@ import type {
 } from "./types.js";
 import { nowIso } from "./utils/id.js";
 import { visibilityKey } from "./visibility.js";
+import { listStatementAnalyses } from "./statement-shadow-audit.js";
+import type { StatementAnalysisAudit, StatementAnalysisFilter } from "./statement-shadow-audit.js";
 
 export const REAL_WORLD_EVENT_ALPHA29_VERSION = "0.7.5-alpha.29";
 export const REAL_WORLD_EVENT_PROJECTION_VERSION = "shadow-projection-v1";
@@ -348,7 +350,17 @@ function parseManifest(operation: RealWorldEventOperation): {
 }
 
 export class RealWorldEventShadowAudit {
-  constructor(private readonly storage: Storage, private readonly resolverVersion: string) {}
+  constructor(
+    private readonly storage: Storage, private readonly resolverVersion: string,
+    private readonly statementsEnabled = false,
+  ) {}
+
+  /** The trusted application supplies the caller's current viewer grants and source partition. */
+  listStatementAnalyses(
+    access: RealWorldObservationAccess, filter: StatementAnalysisFilter = {},
+  ): StatementAnalysisAudit[] {
+    return this.statementsEnabled ? listStatementAnalyses(this.storage, access, filter) : [];
+  }
 
   diagnose(
     access: RealWorldObservationAccess,

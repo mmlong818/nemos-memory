@@ -53,6 +53,7 @@ import type {
   IdentityMemoryStateChange,
   IdentityMemoryStateChangeInput,
   IngestQueueRow,
+  PriorStatementSource,
   SearchFilter,
   Storage,
   StorageNamespace,
@@ -88,6 +89,7 @@ import type {
 import type { ProspectivePatch } from "./types.js";
 import { memorySearchTokens } from "../memory-text.js";
 import { parseMemoryTimestamp } from "../memory-time.js";
+import type { StatementAnalysisFilter, StoredStatementAnalysis } from "../statement-shadow-audit.js";
 
 function realWorldReadLimit(value: number | undefined): number {
   return Math.max(1, Math.min(500, Number.isInteger(value) ? value! : 200));
@@ -118,6 +120,67 @@ export class SqliteStorage implements Storage {
 
   transaction<T>(fn: () => T): T {
     return this.db.transaction(fn)();
+  }
+
+  listPriorStatementSources(
+    tenantId: string, userId: string, spaceId: string, conversationId: string,
+    beforeSeq: number, limit: number,
+  ): PriorStatementSource[] {
+    const rows = this.db.prepare(`
+      SELECT a.*, e.event_seq AS statement_event_seq FROM nemos_event_metadata e
+      JOIN archival a ON a.id=e.event_id AND a.tenant_id=e.tenant_id AND a.user_id=e.user_id
+      WHERE e.tenant_id=? AND e.user_id=? AND e.space_id=? AND e.event_seq<? AND e.generation=0
+        AND json_extract(a.source_json, '$.conversation_id')=? AND a.sensitive=0
+        AND NOT EXISTS (
+          SELECT 1 FROM nemos_statement_revocations r
+          WHERE r.tenant_id=a.tenant_id AND r.user_id=a.user_id AND r.source_id=a.id
+        )
+      ORDER BY e.event_seq DESC LIMIT ?
+    `).all(tenantId, userId, spaceId, beforeSeq, conversationId, limit) as
+      Array<RowMemory & { statement_event_seq: number }>;
+    return rows.map((row) => ({ memory: rowToMemory(row), eventSeq: row.statement_event_seq }));
+  }
+
+  isStatementSourceRetracted(tenantId: string, userId: string, sourceId: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM nemos_statement_revocations WHERE tenant_id=? AND user_id=? AND source_id=?
+    `).get(tenantId, userId, sourceId));
+  }
+
+  hasStatementAnalysis(tenantId: string, userId: string, sourceId: string, version: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM nemos_statement_analyses WHERE tenant_id=? AND user_id=? AND source_id=? AND version=?
+    `).get(tenantId, userId, sourceId, version));
+  }
+
+  insertStatementAnalysis(record: StoredStatementAnalysis): void {
+    this.db.prepare(`
+      INSERT INTO nemos_statement_analyses
+        (tenant_id, user_id, source_id, version, space_id, visibility_key, conversation_id, event_seq, analysis_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (tenant_id, user_id, source_id, version) DO NOTHING
+    `).run(record.tenantId, record.userId, record.sourceId, record.version, record.spaceId,
+      record.visibilityKey, record.conversationId, record.eventSeq, canonicalJson(record));
+  }
+
+  listStatementAnalysisRecords(
+    access: RealWorldObservationAccess, filter: StatementAnalysisFilter, limit: number,
+  ): StoredStatementAnalysis[] {
+    const where = ["tenant_id=?", "user_id=?", "space_id=?", "visibility_key=?"];
+    const params: Array<string | number> = [access.tenantId, access.userId, access.spaceId, access.visibilityKey];
+    if (filter.sourceId !== undefined) {
+      where.push("source_id=?");
+      params.push(filter.sourceId);
+    }
+    if (filter.conversationId !== undefined) {
+      where.push("conversation_id=?");
+      params.push(filter.conversationId);
+    }
+    const rows = this.db.prepare(`
+      SELECT analysis_json FROM nemos_statement_analyses WHERE ${where.join(" AND ")}
+      ORDER BY event_seq DESC, version ASC LIMIT ?
+    `).all(...params, limit) as Array<{ analysis_json: string }>;
+    return rows.map((row) => JSON.parse(row.analysis_json) as StoredStatementAnalysis);
   }
 
   insertRealWorldObservation(
@@ -589,6 +652,10 @@ export class SqliteStorage implements Storage {
     resolverVersion: string,
   ): number {
     return this.transaction(() => {
+      this.db.prepare(`
+        INSERT OR IGNORE INTO nemos_statement_revocations (tenant_id, user_id, source_id)
+        SELECT tenant_id, user_id, id FROM archival WHERE tenant_id=? AND user_id=? AND id=?
+      `).run(tenantId, userId, sourceMemoryId);
       const active = (this.db.prepare(`
         SELECT * FROM real_world_observations
         WHERE tenant_id=? AND user_id=?

@@ -87,6 +87,10 @@ export class Nemos {
     ) {
       throw new Error("[nemos] features.realWorldEvents.mode must be 'off', 'shadow', or 'read'");
     }
+    if (f?.realWorldEvents?.semanticStatements
+      && !["off", "local", "llm"].includes(f.realWorldEvents.semanticStatements.mode)) {
+      throw new Error("[nemos] features.realWorldEvents.semanticStatements.mode must be 'off', 'local', or 'llm'");
+    }
 
     this.storage = makeStorage(config.storage);
     this.llm = makeProvider(config.llm);
