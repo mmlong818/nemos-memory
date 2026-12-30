@@ -33,7 +33,7 @@ const STATEMENT_PATTERNS: ReadonlyArray<{
   { relation: "withdraws", code: "explicit_withdrawal", pattern: /\b(?:withdraw|withdrawing|withdrew|retract|retracted|take back|took back)\b|撤回|收回(?:之前|先前|此前)?(?:的)?(?:说法|陈述|声明)/iu },
   { relation: "corrects", code: "explicit_correction", pattern: /\b(?:correction|correcting|corrected|to correct|rather than|not .{1,80} but)\b|更正|纠正|改正|不是.{1,40}而是|应为/iu },
   { relation: "updates", code: "explicit_update", pattern: /\b(?:update|updated|latest|now scheduled|rescheduled|postponed|moved (?:to|from))\b|更新|最新|改期|改为|推迟|延期|现定于/iu },
-  { relation: "negates", code: "explicit_negation", pattern: /\b(?:did not|does not|do not|never|is not|isn't|was not|wasn't|will not|won't|no longer)\b|并未|没有|未曾|从未|不再|并不是/iu },
+  { relation: "negates", code: "explicit_negation", pattern: /\b(?:did not|does not|do not|never|is not|isn't|was not|wasn't|will not|won't|no longer|wrong|incorrect|false)\b|并未|没有|未曾|从未|不再|并不是|错误|不实/iu },
 ];
 
 const EVENT_RELATION_PATTERNS: ReadonlyArray<{
@@ -162,10 +162,24 @@ function statementRelation(left: TrustedSide, right: TrustedSide, context: Recov
   evidence: EventRelationEvidence[];
   reasons: string[];
 } {
+  const crossSource = crossSourceReference(left, right);
   for (const item of STATEMENT_PATTERNS) {
-    if (item.pattern.test(left.excerpt) && compatibleClaim(left, right, context)) {
-      return { relation: item.relation, evidence: [evidence(left, item.code)], reasons: [item.code] };
+    if (item.pattern.test(left.excerpt) && (compatibleClaim(left, right, context) || crossSource)) {
+      return {
+        relation: item.relation,
+        evidence: crossSource
+          ? [evidence(left, `${item.code}_cross_source_reference`), evidence(right, "cross_source_referent")]
+          : [evidence(left, item.code)],
+        reasons: [crossSource ? `${item.code}_cross_source_reference` : item.code],
+      };
     }
+  }
+  if (crossSource && /\b(?:correct|true|confirmed|accurate)\b|正确|属实|确认|准确/iu.test(left.excerpt)) {
+    return {
+      relation: "supports",
+      evidence: [evidence(left, "explicit_support_cross_source_reference"), evidence(right, "cross_source_referent")],
+      reasons: ["explicit_support_cross_source_reference"],
+    };
   }
   const direction = left.value.observation.direction;
   if (compatibleClaim(left, right, context)) {
@@ -181,6 +195,7 @@ function statementRelation(left: TrustedSide, right: TrustedSide, context: Recov
     if (
       direction === "supports"
       && right.value.observation.direction === "supports"
+      && left.predicateKey === right.predicateKey
       && !context.hardConflicts.includes("grounded_time_mismatch")
     ) {
       return {
@@ -199,15 +214,39 @@ function mentionsOtherSide(subject: TrustedSide, other: TrustedSide): boolean {
   return [...otherTerms].some((term) => term.length >= 3 && text.includes(term));
 }
 
+function crossSourceReference(subject: TrustedSide, other: TrustedSide): boolean {
+  if (subject.value.observation.source_memory_id === other.value.observation.source_memory_id) return false;
+  if (subject.value.observation.created_at < other.value.observation.created_at) return false;
+  if (!/^\s*(?:that|this|it|those|these|the earlier|the previous)\b|^\s*(?:这|那|上述|此前|前述)/iu.test(subject.excerpt)) {
+    return false;
+  }
+  const subjectTerms = normalizedTerms(subject);
+  return [...normalizedTerms(other)].some((term) => term.length >= 3 && subjectTerms.has(term));
+}
+
 function explicitEventRelation(left: TrustedSide, right: TrustedSide): {
   relation: EventRelation;
   evidence: EventRelationEvidence[];
   reasons: string[];
 } | null {
   for (const item of EVENT_RELATION_PATTERNS) {
+    if (item.pattern.test(left.excerpt) && crossSourceReference(left, right)) {
+      return {
+        relation: item.reverse,
+        evidence: [evidence(left, `${item.code}_cross_source_reference`), evidence(right, "cross_source_referent")],
+        reasons: [`${item.code}_cross_source_reference`],
+      };
+    }
     if (item.pattern.test(left.excerpt) && mentionsOtherSide(left, right)) {
       const relation = item.passive.test(left.excerpt) ? item.reverse : item.forward;
       return { relation, evidence: [evidence(left, item.code)], reasons: [item.code] };
+    }
+    if (item.pattern.test(right.excerpt) && crossSourceReference(right, left)) {
+      return {
+        relation: item.forward,
+        evidence: [evidence(left, "cross_source_referent"), evidence(right, `${item.code}_cross_source_reference`)],
+        reasons: [`${item.code}_cross_source_reference`],
+      };
     }
     if (item.pattern.test(right.excerpt) && mentionsOtherSide(right, left)) {
       const relation = item.passive.test(right.excerpt) ? item.forward : item.reverse;

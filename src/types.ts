@@ -1294,6 +1294,14 @@ export interface RealWorldEventsConfig {
     /** Per-pair timeout. Defaults to 1500ms and is capped at 5000ms. */
     timeoutMs?: number;
   };
+  /** Alpha 34 bounded relation adjudication. Disabled unless explicitly set to llm. */
+  semanticRelations?: {
+    mode: "off" | "llm";
+    /** Relation adjudications allowed per committed memory. Defaults to 1 and is capped at 4. */
+    maxPairsPerWrite?: number;
+    /** Per-pair timeout. The alpha 34 adjudicator applies its own bounded default and cap. */
+    timeoutMs?: number;
+  };
 }
 
 export type EventStatus =

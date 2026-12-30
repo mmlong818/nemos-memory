@@ -103,6 +103,52 @@ export function canonicalPredicateKey(surface: string): string | null {
   return normalized.replace(/\s+/g, "_");
 }
 
+export function canonicalEventObjectKey(value: string): string | null {
+  const normalized = value.normalize("NFKC").toLocaleLowerCase().trim()
+    .replace(/^(?:the|a|an)\s+/i, "")
+    .replace(/[^\p{L}\p{N}_#-]+/gu, " ")
+    .replace(/\s+/g, " ");
+  return normalized && normalized.length <= 160 ? normalized : null;
+}
+
+export function eventObjectKeysRelated(left: string, right: string): boolean {
+  const a = canonicalEventObjectKey(left);
+  const b = canonicalEventObjectKey(right);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const shorter = a.length <= b.length ? a : b;
+  const longer = a.length <= b.length ? b : a;
+  return shorter.length >= 3 && (
+    longer.startsWith(`${shorter} `)
+    || longer.endsWith(` ${shorter}`)
+    || longer.includes(` ${shorter} `)
+  );
+}
+
+/** Extracts only explicit identifier-like values that include a digit. */
+export function extractEventUniqueIdentifiers(fragment: string): Array<{ key: string; quote: string; index: number }> {
+  const patterns = [
+    /\b(?:ticket|order|case|incident|invoice|booking|flight|task|issue)\s*(?:id|number|no\.?|#)?\s*[:#-]?\s*([A-Z0-9][A-Z0-9_-]{2,})\b/giu,
+    /(?:订单号|工单号|事件号|发票号|预订号|航班号|任务号|编号)\s*[:：#-]?\s*([A-Z0-9][A-Z0-9_-]{2,})/giu,
+    /#([A-Z0-9][A-Z0-9_-]{2,})\b/giu,
+    /\b([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\b/giu,
+  ];
+  const found = new Map<string, { key: string; quote: string; index: number }>();
+  for (const pattern of patterns) {
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(fragment)) !== null) {
+      const value = match[1]!;
+      if (!/\d/.test(value)) continue;
+      const key = value.normalize("NFKC").toLocaleUpperCase();
+      if (!found.has(key)) {
+        const relative = match[0].indexOf(value);
+        found.set(key, { key, quote: value, index: match.index + Math.max(0, relative) });
+      }
+    }
+  }
+  return [...found.values()];
+}
+
 export function makeGroundingAliases(input: {
   predicateSurface: string;
   predicateKey: string;

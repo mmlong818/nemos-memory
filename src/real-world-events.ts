@@ -36,6 +36,10 @@ import {
   buildEventRelationAudit,
   deriveEventRelations,
 } from "./real-world-event-alpha33.js";
+import {
+  REAL_WORLD_EVENT_ALPHA34_VERSION,
+  adjudicateEventRelations,
+} from "./real-world-event-alpha34.js";
 import { nowIso } from "./utils/id.js";
 import { visibilityKey } from "./visibility.js";
 
@@ -43,8 +47,15 @@ export const REAL_WORLD_EVENT_SCHEMA_VERSION = 1;
 export const REAL_WORLD_EVENT_EXTRACTOR_VERSION = "0.7.5-alpha.28";
 export const DEFAULT_REAL_WORLD_EVENT_RESOLVER_VERSION = "identity-shadow-v2";
 
+const MAX_RELATION_PAIRS_PER_WRITE = 4;
+
 function digest(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
+}
+
+function relationPairBudget(value: number | undefined): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.max(0, Math.min(MAX_RELATION_PAIRS_PER_WRITE, Math.floor(value!)));
 }
 
 function observedTime(memory: Memory): EventTime {
@@ -173,11 +184,15 @@ export class RealWorldEventShadowObserver {
     const sourceWriteEventId = memory.archival_ref ?? memory.id;
     const eventSeq = this.storage.getEventMetadata(sourceWriteEventId)?.event_seq ?? 0;
     const identityConfig = this.config.features?.realWorldEvents?.semanticIdentity;
+    const relationConfig = this.config.features?.realWorldEvents?.semanticRelations;
     const extractionConfig = this.config.features?.realWorldEvents?.semanticExtraction;
     const identityActive = identityConfig?.mode === "diagnostic" || identityConfig?.mode === "llm";
     const identityModelEnabled = identityConfig?.mode === "llm" && extractionConfig?.mode === "llm";
     let identityBudget = identityModelEnabled
       ? Math.max(0, Math.min(4, Math.floor(identityConfig.maxPairsPerWrite ?? 1)))
+      : 0;
+    let relationBudget = relationConfig?.mode === "llm"
+      ? relationPairBudget(relationConfig.maxPairsPerWrite)
       : 0;
     for (const [index, candidate] of candidates.entries()) {
       const idempotencyKey = digest({
@@ -243,7 +258,18 @@ export class RealWorldEventShadowObserver {
       const existingEvents = this.storage.listRealWorldEvents(access);
       if (candidate.occurrenceState === "negated") {
         this.storage.insertRealWorldObservation(observation, operation);
-        this.observeRelations(access, memory, observation, event, existingEvents);
+        const relationResult = await this.observeRelations(
+          access,
+          memory,
+          observation,
+          event,
+          existingEvents,
+          relationBudget,
+          relationConfig?.mode === "llm" ? extractionConfig?.provider ?? this.llm : undefined,
+          relationConfig?.timeoutMs,
+          extractionConfig?.allowSensitive,
+        );
+        relationBudget -= relationResult.modelCalls;
         continue;
       }
       let assessments = buildIdentityAssessments(
@@ -282,30 +308,72 @@ export class RealWorldEventShadowObserver {
         assessments,
         expected_event_revision: null,
       });
-      this.observeRelations(access, memory, observation, event, existingEvents);
+      const relationResult = await this.observeRelations(
+        access,
+        memory,
+        observation,
+        event,
+        existingEvents,
+        relationBudget,
+        relationConfig?.mode === "llm" ? extractionConfig?.provider ?? this.llm : undefined,
+        relationConfig?.timeoutMs,
+        extractionConfig?.allowSensitive,
+      );
+      relationBudget -= relationResult.modelCalls;
     }
   }
 
-  private observeRelations(
+  private async observeRelations(
     access: ReturnType<typeof trustedAccessForMemory>,
     memory: Memory,
     observation: EventObservation,
     candidate: RealWorldEvent,
     existingEvents: RealWorldEvent[],
-  ): void {
+    budget: number,
+    provider: LLMProvider | undefined,
+    timeoutMs: number | undefined,
+    allowSensitive: boolean | undefined,
+  ): Promise<{ modelCalls: number }> {
     const candidateSide: SemanticIdentityPairSide = {
       event: candidate,
       observation,
       source: { content: memory.content, sensitive: memory.sensitive },
     };
+    let modelCalls = 0;
     for (const existing of existingEvents) {
       const existingSide = this.identitySideForEvent(access, existing);
       if (!existingSide) continue;
+      if (existingSide.observation.source_write_event_id === observation.source_write_event_id) continue;
       const pair = { left: candidateSide, right: existingSide };
-      const derivation = deriveEventRelations(pair);
+      const deterministic = deriveEventRelations(pair);
+      const useAdjudicator = provider !== undefined
+        && modelCalls < budget
+        && deterministic.statementRelation === "unknown"
+        && deterministic.eventRelation === "unknown";
+      const derivation = useAdjudicator
+        ? await adjudicateEventRelations(pair, { provider, timeoutMs, allowSensitive })
+        : deterministic;
+      if (useAdjudicator) modelCalls += 1;
       const audit = buildEventRelationAudit(pair, derivation, observation.created_at);
-      if (audit) this.storage.insertRealWorldEventRelation(audit);
+      if (audit) {
+        this.storage.insertRealWorldEventRelation(useAdjudicator ? {
+          ...audit,
+          id: `rwr:${digest({
+            left_event_id: audit.left_event_id,
+            right_event_id: audit.right_event_id,
+            left_observation_id: audit.left_observation_id,
+            right_observation_id: audit.right_observation_id,
+            statement_relation: audit.statement_relation,
+            event_relation: audit.event_relation,
+            evidence: audit.evidence,
+            reasons: audit.reasons,
+            resolver_version: REAL_WORLD_EVENT_ALPHA34_VERSION,
+          })}`,
+          resolver_version: REAL_WORLD_EVENT_ALPHA34_VERSION,
+        } : audit);
+      }
     }
+    return { modelCalls };
   }
 
   private identitySideForEvent(

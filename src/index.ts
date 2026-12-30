@@ -56,6 +56,11 @@ export {
   buildEventRelationAudit,
   deriveEventRelations,
 } from "./real-world-event-alpha33.js";
+export {
+  REAL_WORLD_EVENT_ALPHA34_VERSION,
+  adjudicateEventRelations,
+  type EventRelationAdjudicationOptions,
+} from "./real-world-event-alpha34.js";
 
 // v0.8：五层可见性辅助函数
 export {

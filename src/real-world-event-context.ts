@@ -1,5 +1,10 @@
 import type { EventObservation, RealWorldEvent } from "./types.js";
-import { groundEventObservation } from "./real-world-event-grounding.js";
+import {
+  canonicalEventObjectKey,
+  eventObjectKeysRelated,
+  extractEventUniqueIdentifiers,
+  groundEventObservation,
+} from "./real-world-event-grounding.js";
 
 const MAX_CONTEXT_CHARS = 240;
 
@@ -15,12 +20,12 @@ export interface EventContextPair {
 }
 
 export interface EventContextAnchor {
-  kind: "subject" | "time" | "predicate" | "object";
+  kind: "subject" | "time" | "predicate" | "object" | "identifier" | "reference";
   value: string;
   quote: string;
   sourceMemoryId: string;
   fragment: { start: number; end: number };
-  origin: "observation" | "same_source_context";
+  origin: "observation" | "same_source_context" | "paired_source_reference";
 }
 
 export interface RecoveredEventSideContext {
@@ -29,6 +34,8 @@ export interface RecoveredEventSideContext {
   predicateKey: string | null;
   timeKey: string | null;
   objectKeys: string[];
+  uniqueIdentifiers: string[];
+  occurrenceState: string | null;
   anchors: EventContextAnchor[];
 }
 
@@ -43,6 +50,17 @@ export interface RecoveredEventContext {
     objects: string[];
     evidenceCount: number;
     hasDiscriminatingEvidence: boolean;
+    coreObjectMatch: boolean;
+    coreObjectConflict: boolean;
+    uniqueIdentifierMatch: boolean;
+    uniqueIdentifierConflict: boolean;
+    polarityDifference: boolean;
+    exactRepetition: boolean;
+    explicitRepetition: boolean;
+    explicitDistinct: boolean;
+    pairedReference: boolean;
+    sameEligible: boolean;
+    distinctEligible: boolean;
   };
   hardConflicts: string[];
 }
@@ -56,6 +74,19 @@ function samePartition(left: RealWorldEvent, right: RealWorldEvent): boolean {
 
 function normalized(value: string): string {
   return value.normalize("NFKC").toLocaleLowerCase().trim().replace(/\s+/g, " ");
+}
+
+function emptySideContext(): RecoveredEventSideContext {
+  return {
+    trusted: false,
+    subjectKey: null,
+    predicateKey: null,
+    timeKey: null,
+    objectKeys: [],
+    uniqueIdentifiers: [],
+    occurrenceState: null,
+    anchors: [],
+  };
 }
 
 function sourceFragment(side: EventContextPairSide): { text: string; start: number; end: number } | null {
@@ -152,16 +183,16 @@ function firstPerson(text: string): { quote: string; index: number } | null {
 
 function sideContext(side: EventContextPairSide): RecoveredEventSideContext {
   const fragment = sourceFragment(side);
-  if (!fragment) return { trusted: false, subjectKey: null, predicateKey: null, timeKey: null, objectKeys: [], anchors: [] };
+  if (!fragment) return emptySideContext();
   if (
     side.event.tenant_id !== side.observation.tenant_id
     || side.event.user_id !== side.observation.user_id
     || side.event.space_id !== side.observation.space_id
     || side.event.visibility_key !== side.observation.visibility_key
     || side.observation.asserted_event_type !== side.event.event_type
-  ) return { trusted: false, subjectKey: null, predicateKey: null, timeKey: null, objectKeys: [], anchors: [] };
+  ) return emptySideContext();
   const grounded = groundEventObservation(side.observation, fragment.text);
-  if (!grounded) return { trusted: false, subjectKey: null, predicateKey: null, timeKey: null, objectKeys: [], anchors: [] };
+  if (!grounded) return emptySideContext();
 
   const anchors: EventContextAnchor[] = [];
   let subjectKey = grounded.subjectKey;
@@ -200,13 +231,88 @@ function sideContext(side: EventContextPairSide): RecoveredEventSideContext {
   ));
   const objectsValue = side.observation.asserted_attributes.objects;
   const objectKeys = Array.isArray(objectsValue)
-    ? [...new Set(objectsValue.filter((value): value is string => typeof value === "string" && fragment.text.includes(value)).map(normalized))]
+    ? [...new Set(objectsValue
+      .filter((value): value is string => typeof value === "string" && fragment.text.includes(value))
+      .map(canonicalEventObjectKey)
+      .filter((value): value is string => value !== null))]
     : [];
   for (const value of objectKeys) {
-    const original = (objectsValue as string[]).find((item) => normalized(item) === value)!;
+    const original = (objectsValue as string[]).find((item) => canonicalEventObjectKey(item) === value)!;
     anchors.push(anchor(side, "object", value, original, fragment.start + fragment.text.indexOf(original), "observation"));
   }
-  return { trusted: true, subjectKey, predicateKey: grounded.predicateKey, timeKey, objectKeys, anchors };
+  const identifiers = extractEventUniqueIdentifiers(fragment.text);
+  for (const identifier of identifiers) {
+    anchors.push(anchor(
+      side, "identifier", identifier.key, identifier.quote,
+      fragment.start + identifier.index, "observation",
+    ));
+  }
+  const state = side.observation.asserted_attributes.occurrence_state;
+  return {
+    trusted: true,
+    subjectKey,
+    predicateKey: grounded.predicateKey,
+    timeKey,
+    objectKeys,
+    uniqueIdentifiers: identifiers.map((value) => value.key),
+    occurrenceState: typeof state === "string" ? state : null,
+    anchors,
+  };
+}
+
+function explicitReference(text: string): { quote: string; index: number; subject: boolean; time: boolean } | null {
+  const event = text.match(/\b(?:same|that|this|previous|prior)\s+(?:event|meeting|incident|order|appointment|trip|occurrence)\b|(?:同一|这次|那次|上述|前述)(?:事件|会议|事故|订单|预约|行程)/iu);
+  if (event?.index !== undefined) return { quote: event[0], index: event.index, subject: true, time: true };
+  const subject = text.match(/\b(?:same|that|this)\s+(?:person|user|customer|patient|speaker)\b|(?:同一个|这个|那个|上述)(?:人|用户|客户|患者|说话者)/iu);
+  if (subject?.index !== undefined) return { quote: subject[0], index: subject.index, subject: true, time: false };
+  const time = text.match(/\b(?:same|that)\s+(?:day|date|time)\b|(?:同一天|同日|当天|那天|这个时间|同一时间)/iu);
+  return time?.index === undefined ? null : { quote: time[0], index: time.index, subject: false, time: true };
+}
+
+function hasAmbiguousReference(text: string): boolean {
+  return /\b(?:maybe|perhaps|possibly|either|one of|he or she|they or someone)\b|(?:可能|也许|或许|其中一个|某一个|不确定|他或她)/iu.test(text);
+}
+
+function hasExplicitRepetition(text: string): boolean {
+  return /\b(?:again|once more|another time|repeatedly)\b|(?:再次|又一次|再一次|重新|重复)/iu.test(text);
+}
+
+function hasExplicitDistinct(text: string): boolean {
+  return /\b(?:another|different|separate|other)\s+(?:event|meeting|incident|order|appointment|trip|occurrence)\b|(?:另一个|另一次|不同的|另外的)(?:事件|会议|事故|订单|预约|行程)/iu.test(text);
+}
+
+function recoverFromPairedReference(
+  side: EventContextPairSide,
+  current: RecoveredEventSideContext,
+  antecedentSide: EventContextPairSide,
+  antecedent: RecoveredEventSideContext,
+): RecoveredEventSideContext {
+  if (!current.trusted || !antecedent.trusted) return current;
+  if (side.observation.source_memory_id === antecedentSide.observation.source_memory_id) return current;
+  if (side.observation.direction === "retracts" || antecedentSide.observation.direction === "retracts") return current;
+  const fragment = sourceFragment(side);
+  if (!fragment || hasAmbiguousReference(fragment.text) || hasExplicitRepetition(fragment.text) || hasExplicitDistinct(fragment.text)) {
+    return current;
+  }
+  const reference = explicitReference(fragment.text);
+  if (!reference) return current;
+  if (side.observation.direction === "updates" && !(reference.subject && reference.time)) return current;
+  const next: RecoveredEventSideContext = { ...current, anchors: [...current.anchors] };
+  if (!next.subjectKey && reference.subject && antecedent.subjectKey) {
+    next.subjectKey = antecedent.subjectKey;
+    next.anchors.push(anchor(
+      side, "reference", antecedent.subjectKey, reference.quote,
+      fragment.start + reference.index, "paired_source_reference",
+    ));
+  }
+  if (!next.timeKey && reference.time && antecedent.timeKey) {
+    next.timeKey = antecedent.timeKey;
+    next.anchors.push(anchor(
+      side, "reference", antecedent.timeKey, reference.quote,
+      fragment.start + reference.index, "paired_source_reference",
+    ));
+  }
+  return next;
 }
 
 function sameSourceDifferentOrdinal(pair: EventContextPair): boolean {
@@ -221,13 +327,48 @@ function sameSourceDifferentOrdinal(pair: EventContextPair): boolean {
 /** Recovers only auditable, same-partition context from each side's own source text. */
 export function recoverEventContext(pair: EventContextPair): RecoveredEventContext {
   const partition = samePartition(pair.left.event, pair.right.event);
-  const left = sideContext(pair.left);
-  const right = sideContext(pair.right);
+  const initialLeft = sideContext(pair.left);
+  const initialRight = sideContext(pair.right);
+  const left = partition
+    ? recoverFromPairedReference(pair.left, initialLeft, pair.right, initialRight)
+    : initialLeft;
+  const right = partition
+    ? recoverFromPairedReference(pair.right, initialRight, pair.left, initialLeft)
+    : initialRight;
   const subject = Boolean(left.subjectKey && right.subjectKey && left.subjectKey === right.subjectKey);
   const predicate = Boolean(left.predicateKey && left.predicateKey === right.predicateKey);
   const time = Boolean(left.timeKey && right.timeKey && left.timeKey === right.timeKey);
-  const objects = left.objectKeys.filter((value) => right.objectKeys.includes(value));
+  const objects = left.objectKeys.filter((value) => right.objectKeys.some((other) => eventObjectKeysRelated(value, other)));
+  const coreObjectMatch = objects.length > 0;
+  const coreObjectConflict = left.objectKeys.length > 0 && right.objectKeys.length > 0 && !coreObjectMatch;
+  const uniqueIdentifiers = left.uniqueIdentifiers.filter((value) => right.uniqueIdentifiers.includes(value));
+  const uniqueIdentifierMatch = uniqueIdentifiers.length > 0;
+  const uniqueIdentifierConflict = left.uniqueIdentifiers.length > 0
+    && right.uniqueIdentifiers.length > 0
+    && !uniqueIdentifierMatch;
+  const leftFragment = sourceFragment(pair.left)?.text ?? "";
+  const rightFragment = sourceFragment(pair.right)?.text ?? "";
+  const exactRepetition = pair.left.observation.source_memory_id !== pair.right.observation.source_memory_id
+    && normalized(leftFragment) === normalized(rightFragment);
+  const explicitRepetition = hasExplicitRepetition(leftFragment) || hasExplicitRepetition(rightFragment);
+  const explicitDistinct = hasExplicitDistinct(leftFragment) || hasExplicitDistinct(rightFragment);
+  const polarityDifference = (left.occurrenceState === "negated") !== (right.occurrenceState === "negated");
+  const pairedReference = [...left.anchors, ...right.anchors]
+    .some((value) => value.origin === "paired_source_reference");
   const evidenceCount = Number(subject) + Number(predicate) + Number(time) + Number(objects.length > 0);
+  const anchoredCoreObject = coreObjectMatch && (
+    (subject && time)
+    || (subject && predicate)
+    || (time && predicate)
+  );
+  const repeatedClaim = exactRepetition && predicate && (subject || time || coreObjectMatch);
+  const sameEligible = !explicitRepetition
+    && !explicitDistinct
+    && (uniqueIdentifierMatch || anchoredCoreObject || repeatedClaim || (pairedReference && predicate && subject && time));
+  const distinctEligible = uniqueIdentifierConflict
+    || ((explicitRepetition || explicitDistinct) && (predicate || coreObjectMatch || uniqueIdentifierMatch))
+    || (coreObjectConflict && subject && time && predicate)
+    || (!predicate && coreObjectMatch && subject && time);
   const hardConflicts: string[] = [];
   if (!partition) hardConflicts.push("partition_mismatch");
   else if (pair.left.event.event_type !== pair.right.event.event_type) hardConflicts.push("event_type_mismatch");
@@ -238,6 +379,7 @@ export function recoverEventContext(pair: EventContextPair): RecoveredEventConte
   if (partition && left.timeKey && right.timeKey && left.timeKey !== right.timeKey) {
     hardConflicts.push("grounded_time_mismatch");
   }
+  if (partition && uniqueIdentifierConflict) hardConflicts.push("unique_identifier_mismatch");
   return {
     samePartition: partition,
     left,
@@ -248,7 +390,18 @@ export function recoverEventContext(pair: EventContextPair): RecoveredEventConte
       time,
       objects,
       evidenceCount,
-      hasDiscriminatingEvidence: subject || time || objects.length > 0,
+      hasDiscriminatingEvidence: sameEligible,
+      coreObjectMatch,
+      coreObjectConflict,
+      uniqueIdentifierMatch,
+      uniqueIdentifierConflict,
+      polarityDifference,
+      exactRepetition,
+      explicitRepetition,
+      explicitDistinct,
+      pairedReference,
+      sameEligible,
+      distinctEligible,
     },
     hardConflicts,
   };

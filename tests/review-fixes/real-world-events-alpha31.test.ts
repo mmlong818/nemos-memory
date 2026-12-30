@@ -33,7 +33,7 @@ test("alpha31 pair API calls the model only for grounded deterministic ambiguity
     provider: provider(async () => {
       calls += 1;
       return JSON.stringify({
-        decision: "same",
+        decision: "distinct",
         confidence: 0.96,
         left_quote: "Atlas planning meeting",
         right_quote: "Atlas project meeting",
@@ -41,7 +41,7 @@ test("alpha31 pair API calls the model only for grounded deterministic ambiguity
     }),
   });
   assert.equal(calls, 1);
-  assert.equal(result.decision, "same");
+  assert.equal(result.decision, "distinct");
   assert.equal(result.confidence, 0.9, "semantic confidence must remain capped");
   assert.equal(result.usedModel, true);
   assert.ok(result.reasons.includes("semantic_quotes_grounded"));
@@ -72,7 +72,7 @@ test("alpha31 pair API rejects ungrounded decisions and sensitive external calls
     provider: provider(async () => {
       calls += 1;
       return JSON.stringify({
-        decision: "same",
+        decision: "distinct",
         confidence: 1,
         left_quote: "fabricated left evidence",
         right_quote: "fabricated right evidence",
@@ -118,7 +118,7 @@ test("alpha31 pair API bounds timeout and conservatively degrades provider failu
 });
 
 for (const backend of ["memory", "sqlite"] as const) {
-  test(`alpha31 ${backend} shadow adjudicates one grounded possible pair without merging events`, async () => {
+  test(`alpha34 ${backend} shadow keeps a pair possible when extraction has no identity-bearing object`, async () => {
     let extractionCalls = 0;
     let identityCalls = 0;
     const semanticProvider = provider(async (system, user) => {
@@ -169,11 +169,11 @@ for (const backend of ["memory", "sqlite"] as const) {
       };
       const diagnostic = nemos.realWorldEventShadow().diagnose(access);
       assert.equal(extractionCalls, 2);
-      assert.equal(identityCalls, 1);
+      assert.equal(identityCalls, 0);
       assert.equal(diagnostic.events.length, 2, "semantic adjudication must not merge projections");
       assert.ok(diagnostic.identity_assessments.some((assessment) => (
-        assessment.decision === "same"
-        && assessment.reasons.includes("semantic_quotes_grounded")
+        assessment.decision === "possible"
+        && assessment.reasons.includes("model_ineligible")
         && assessment.resolver_version.includes("alpha.32")
       )));
     } finally {

@@ -67,7 +67,7 @@ interface ModelDecision {
 
 const SYSTEM_PROMPT = `Decide whether two source-grounded event observations describe the same real-world occurrence.
 Return JSON only: {"decision":"same|distinct|possible","confidence":0.0,"left_quote":"exact substring from left evidence","right_quote":"exact substring from right evidence"}.
-Use only the supplied evidence, structured fields, and supplied audit anchors. Both quotes must directly support the decision. Negation or a changed event state does not by itself make event identity distinct. Return same only when at least two independent identity signals agree, including subject, exact time, or object. Use possible whenever identity is not established. Do not infer missing people, dates, locations, quantities, or links.`;
+Use only the supplied evidence, structured fields, and audit roles. Both quotes must directly support the decision. Treat unique identifiers and core objects as identity-bearing; subject, time, and predicate are context, not interchangeable votes. Negation is assertion polarity, not event identity. "Again" or "another" indicates a separate occurrence. Return same only when audit_context.same_eligible is true. Return distinct only when audit_context.distinct_eligible is true and the quotes expose the differing identity-bearing evidence. Otherwise return possible. Do not infer missing people, dates, locations, quantities, or links.`;
 
 function samePartition(left: RealWorldEvent, right: RealWorldEvent): boolean {
   return left.tenant_id === right.tenant_id
@@ -202,16 +202,15 @@ export async function adjudicateSemanticIdentityPair(
     };
   }
   if (deterministic.decision === "same") {
-    if (context.shared.evidenceCount < 2 || !context.shared.hasDiscriminatingEvidence) {
-      return fallback(["deterministic_same_lacks_multiple_evidence"]);
+    if (context.shared.sameEligible) {
+      return {
+        decision: "same",
+        confidence: deterministic.score,
+        reasons: ["deterministic_same", "discriminating_identity_evidence", ...deterministic.reasons],
+        usedModel: false,
+        evidence: null,
+      };
     }
-    return {
-      decision: "same",
-      confidence: deterministic.score,
-      reasons: ["deterministic_same", "multiple_grounded_identity_signals", ...deterministic.reasons],
-      usedModel: false,
-      evidence: null,
-    };
   }
   if (!context.samePartition || !samePartition(input.left.event, input.right.event)) {
     return fallback(["semantic_partition_mismatch"]);
@@ -249,6 +248,8 @@ export async function adjudicateSemanticIdentityPair(
         left_anchors: context.left.anchors,
         right_anchors: context.right.anchors,
         shared: context.shared,
+        same_eligible: context.shared.sameEligible,
+        distinct_eligible: context.shared.distinctEligible,
       },
     }), options.timeoutMs));
   } catch {
@@ -267,11 +268,14 @@ export async function adjudicateSemanticIdentityPair(
   if (decision !== "possible" && raw.confidence < 0.7) {
     return fallback(["semantic_confidence_too_low"], true);
   }
-  if (decision === "same" && (context.shared.evidenceCount < 2 || !context.shared.hasDiscriminatingEvidence)) {
-    return fallback(["semantic_same_lacks_multiple_evidence"], true);
+  if (decision === "same" && !context.shared.sameEligible) {
+    return fallback([
+      "semantic_same_lacks_discriminating_evidence",
+      "semantic_same_lacks_multiple_evidence",
+    ], true);
   }
-  if (decision === "distinct") {
-    return fallback(["semantic_distinct_without_hard_conflict"], true);
+  if (decision === "distinct" && !context.shared.distinctEligible) {
+    return fallback(["semantic_distinct_lacks_discriminating_evidence"], true);
   }
   const numericConfidence = raw.confidence;
   const confidence = Math.max(0, Math.min(decision === "possible" ? 0.5 : 0.9, numericConfidence));
