@@ -10,9 +10,12 @@ import type {
   LogLevel,
   Memory,
   NemosConfig,
+  RealWorldEventCandidateWrite,
   RealWorldEventOperation,
   RealWorldEvent,
   RealWorldEventMode,
+  SemanticEventExtractionDiagnostic,
+  SemanticEventExtractionResult,
 } from "./types.js";
 import {
   RealWorldEventShadowAudit,
@@ -24,7 +27,12 @@ import {
 import {
   REAL_WORLD_EVENT_ALPHA30_VERSION,
   extractSemanticEventCandidates,
+  replayPreOverlapEventCandidates,
+  semanticObservationFragment,
+  type SemanticEventExtractionOptions,
 } from "./real-world-event-alpha30.js";
+import { replayAlpha36EventCandidates } from "./real-world-event-alpha36-replay.js";
+import { compareText } from "./real-world-event-extraction-stability.js";
 import {
   type SemanticIdentityPairSide,
 } from "./real-world-event-alpha31.js";
@@ -51,9 +59,54 @@ export const REAL_WORLD_EVENT_EXTRACTOR_VERSION = "0.7.5-alpha.28";
 export const DEFAULT_REAL_WORLD_EVENT_RESOLVER_VERSION = "identity-shadow-v2";
 
 const MAX_RELATION_PAIRS_PER_WRITE = 4;
+const SEMANTIC_EXTRACTION_FORMAT = "overlap-v2";
+const HISTORICAL_OBSERVATION_SCAN_LIMIT = 500;
+
+type HistoricalContract = "pre-overlap" | "alpha36";
+type HistoricalPlan = {
+  extraction: SemanticEventExtractionResult;
+  writes: RealWorldEventCandidateWrite[];
+  prefix: number;
+};
 
 function digest(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
+}
+
+function isModelCandidateDiagnostic(diagnostic: SemanticEventExtractionDiagnostic): boolean {
+  return diagnostic.channel === "llm" && diagnostic.candidate_index >= 0;
+}
+
+function canonicalSourceDiagnostics(diagnostics: SemanticEventExtractionDiagnostic[]): SemanticEventExtractionDiagnostic[] {
+  const ordered = diagnostics.filter(isModelCandidateDiagnostic).map((item) => ({ ...item, candidate_index: 0 }));
+  const sorted = ordered.map((item) => ({ item, key: canonicalJson(item) }))
+    .sort((a, b) => compareText(a.key, b.key));
+  let index = 0;
+  return diagnostics.map((item) => {
+    if (!isModelCandidateDiagnostic(item)) return item;
+    const next = { ...sorted[index]!.item, candidate_index: index };
+    index++;
+    return next;
+  });
+}
+
+function isHistoricalDiagnosticSequence(value: unknown): value is SemanticEventExtractionDiagnostic[] {
+  let modelIndex = 0;
+  return Array.isArray(value) && value.every((item) => item !== null && typeof item === "object"
+    && (item.channel === "local" || item.channel === "llm")
+    && Number.isInteger(item.candidate_index) && item.candidate_index >= -1
+    && (!isModelCandidateDiagnostic(item) || item.candidate_index === modelIndex++));
+}
+
+function singleReplayResponse(options: SemanticEventExtractionOptions): SemanticEventExtractionOptions {
+  const original = options.provider;
+  if (!original) return options;
+  let pending: Promise<string> | undefined;
+  return { ...options, provider: {
+    name: original.name,
+    modelId: original.modelId,
+    chat: (...args) => pending ??= Promise.resolve().then(() => original.chat(...args)),
+  } };
 }
 
 function relationPairBudget(value: number | undefined): number {
@@ -147,19 +200,34 @@ export class RealWorldEventShadowObserver {
       }
     }
     try {
-      const semanticConfig = this.config.features?.realWorldEvents?.semanticExtraction;
-      const extraction = await extractSemanticEventCandidates(memory, {
-        tenantId,
-        userId,
-        spaceId: memory.scope,
-        visibilityKey: visibilityKey(memory, userId),
-      }, {
-        ...(semanticConfig?.mode === "llm"
-          ? { provider: semanticConfig.provider ?? this.llm }
-          : {}),
-        timeoutMs: semanticConfig?.timeoutMs,
-        allowSensitive: semanticConfig?.allowSensitive,
+      await this.observeEventSource(tenantId, userId, memory);
+    } catch (error) {
+      this.warnShadow("[nemos real-world-events] shadow observation failed", {
+        err: error instanceof Error ? error.message : String(error),
       });
+    }
+  }
+
+  /** Operator-only repair. Supply the original transcript and its independently recorded digest. */
+  async repairHistoricalProjection(tenantId: string, userId: string, memory: Memory, evidence: {
+    contract: HistoricalContract;
+    response: string;
+    responseSha256: string;
+  }): Promise<number> {
+    if (this.mode !== "shadow" || memory.layer !== "archival"
+      || (evidence.contract !== "pre-overlap" && evidence.contract !== "alpha36")
+      || typeof evidence.response !== "string"
+      || createHash("sha256").update(evidence.response).digest("hex") !== evidence.responseSha256) {
+      throw new Error("[nemos real-world-events] invalid historical repair evidence");
+    }
+    return this.observeEventSource(tenantId, userId, memory, evidence);
+  }
+
+  private async observeEventSource(tenantId: string, userId: string, memory: Memory, repair?: {
+    contract: HistoricalContract;
+    response: string;
+  }): Promise<number> {
+      const semanticConfig = this.config.features?.realWorldEvents?.semanticExtraction;
       const sourceWriteEventId = memory.archival_ref ?? memory.id;
       const idempotencyKey = digest({
         tenant_id: tenantId,
@@ -169,8 +237,92 @@ export class RealWorldEventShadowObserver {
         extractor_version: REAL_WORLD_EVENT_EXTRACTOR_VERSION,
       });
       const observationId = `rwo:${idempotencyKey}`;
+      const operationId = `rwo-op:${digest({ kind: "APPEND_OBSERVATION", observation_id: observationId })}`;
       const createdAt = memory.created_at;
       const partition = visibilityKey(memory, userId);
+      const access = trustedAccessForMemory(tenantId, userId, memory);
+      if (memory.layer === "archival") {
+        const live = this.storage.get(tenantId, userId, "archival", memory.id);
+        if (!live || live.content !== memory.content || live.scope !== memory.scope
+          || visibilityKey(live, userId) !== partition || live.invalid_at != null || live.expired_at != null
+          || (live.belief_state && live.belief_state !== "active")
+          || this.storage.isStatementSourceRetracted(tenantId, userId, memory.id)) {
+          throw new Error("[nemos real-world-events] repair refused: archival source is unavailable, changed or retracted");
+        }
+      }
+      const existing = this.storage.getRealWorldObservation(access, observationId);
+      const existingOperation = existing ? this.storage.getRealWorldEventOperation(access, operationId) : null;
+      const unversioned = !!existing && existingOperation?.payload_json == null;
+      if (repair && !unversioned) throw new Error("[nemos real-world-events] no unversioned source to repair");
+      // Recompute the prior extraction contract rather than accepting a different payload or
+      // migrating existing projection keys during ordinary source replay.
+      const context = {
+        tenantId, userId, spaceId: memory.scope, visibilityKey: partition,
+      };
+      const options = {
+        ...(semanticConfig?.mode === "llm" ? { provider: semanticConfig.provider ?? this.llm } : {}),
+        timeoutMs: semanticConfig?.timeoutMs,
+        allowSensitive: semanticConfig?.allowSensitive,
+      };
+      let extraction: SemanticEventExtractionResult;
+      let recovery: HistoricalPlan | undefined;
+      if (unversioned) {
+        const replayOptions = singleReplayResponse(repair
+          ? { ...options, provider: { name: "historical-transcript", chat: async () => repair.response } }
+          : options);
+        const runners = {
+          "pre-overlap": replayPreOverlapEventCandidates,
+          alpha36: replayAlpha36EventCandidates,
+        };
+        const contracts: HistoricalContract[] = repair ? [repair.contract] : ["pre-overlap", "alpha36"];
+        const proven: Array<HistoricalPlan & { contract: HistoricalContract }> = [];
+        let partialFound = false;
+        for (const contract of contracts) {
+          const replay = await runners[contract](memory, context, replayOptions);
+          const historical = existing.asserted_attributes.semantic_extraction_diagnostics ?? [];
+          if (!isHistoricalDiagnosticSequence(historical)
+            || canonicalJson(canonicalSourceDiagnostics(historical)) !== canonicalJson(canonicalSourceDiagnostics(replay.diagnostics))) continue;
+          const plan = this.historicalPrefix(tenantId, userId, memory, replay);
+          if (!plan) continue;
+          if (plan.prefix === plan.writes.length) {
+            proven.push({ ...plan, contract });
+            break;
+          }
+          partialFound = true;
+          proven.push({ ...plan, contract });
+        }
+        const chosen = proven[0];
+        if (!chosen) throw new Error("[nemos real-world-events] idempotency key payload conflict");
+        if (partialFound && (proven.some((other) => canonicalJson(other.writes) !== canonicalJson(chosen.writes))
+          || chosen.prefix === 0)) {
+          throw new Error("[nemos real-world-events] historical suffix is ambiguous; verified transcript repair required");
+        }
+        extraction = chosen.extraction;
+        if (chosen.prefix < chosen.writes.length) {
+          if (!repair) {
+            // Old diagnostics do not record every semantic field. Auto-complete only
+            // suffix candidates independently reproducible without a model transcript.
+            const local = await runners[chosen.contract](memory, context, {});
+            const localCandidates = new Set(local.candidates.map(canonicalJson));
+            if (extraction.candidates.slice(chosen.prefix).some((candidate) => !localCandidates.has(canonicalJson(candidate)))) {
+              throw new Error("[nemos real-world-events] historical suffix is not locally reproducible; verified transcript repair required");
+            }
+          }
+          recovery = chosen;
+        }
+      } else {
+        extraction = await extractSemanticEventCandidates(memory, context, options);
+      }
+      let diagnostics = canonicalSourceDiagnostics(extraction.diagnostics);
+      if (diagnostics.some(isModelCandidateDiagnostic)) {
+        const historical = existing?.asserted_attributes.semantic_extraction_diagnostics;
+        if (isHistoricalDiagnosticSequence(historical)
+          && canonicalJson(canonicalSourceDiagnostics(historical)) === canonicalJson(diagnostics)) {
+          // Replay old ordering only for equivalent diagnostics. Storage still checks the
+          // complete observation and operation, including every non-diagnostic field.
+          diagnostics = historical;
+        }
+      }
       const observation: EventObservation = {
         id: observationId,
         tenant_id: tenantId,
@@ -184,8 +336,8 @@ export class RealWorldEventShadowObserver {
         asserted_event_type: "other",
         asserted_time: observedTime(memory),
         asserted_participants: [],
-        asserted_attributes: extraction.diagnostics.length > 0
-          ? { semantic_extraction_diagnostics: extraction.diagnostics }
+        asserted_attributes: diagnostics.length > 0
+          ? { semantic_extraction_diagnostics: diagnostics }
           : {},
         occurrence_ordinal: null,
         extractor: "nemos-source-shadow",
@@ -195,8 +347,15 @@ export class RealWorldEventShadowObserver {
         created_at: createdAt,
         retracted_at: null,
       };
+      const candidateManifest = !unversioned && memory.layer === "archival"
+        ? digest(extraction.candidates.map((candidate) => {
+          const { observation: assertion } = this.candidateObservation(tenantId, userId, memory, candidate, 0);
+          // Bind the persisted assertion and projection anchor, not the batch index or display quote.
+          return canonicalJson({ assertion, identity_anchor: candidate.identityAnchor });
+        }).sort(compareText))
+        : undefined;
       const operation: RealWorldEventOperation = {
-        id: `rwo-op:${digest({ kind: "APPEND_OBSERVATION", observation_id: observationId })}`,
+        id: operationId,
         tenant_id: tenantId,
         user_id: userId,
         space_id: memory.scope,
@@ -207,14 +366,133 @@ export class RealWorldEventShadowObserver {
         idempotency_key: `append:${idempotencyKey}`,
         resolver_version: this.resolverVersion,
         created_at: createdAt,
+        ...(candidateManifest !== undefined
+          ? { payload_json: canonicalJson({
+            semantic_extraction_format: SEMANTIC_EXTRACTION_FORMAT,
+            candidate_manifest_sha256: candidateManifest,
+          }) }
+          : {}),
       };
+      if (recovery) {
+        const plan = recovery;
+        return this.storage.transaction(() => {
+          const live = this.storage.get(tenantId, userId, "archival", memory.id);
+          if (!live || live.content !== memory.content || live.archival_ref !== memory.archival_ref
+            || live.event_at !== memory.event_at || live.valid_at !== memory.valid_at
+            || !this.storage.canResumeHistoricalEventProjection?.(access, observation, operation, plan.writes, plan.prefix)) {
+            throw new Error("[nemos real-world-events] historical prefix is not an intact append-only journal; repair refused");
+          }
+          this.storage.insertRealWorldObservation(observation, operation);
+          for (const write of plan.writes.slice(plan.prefix)) {
+            if (write.observation.direction === "contradicts") {
+              this.storage.insertRealWorldObservation(write.observation, write.operation);
+            } else {
+              this.storage.insertRealWorldEventCandidate(write);
+            }
+          }
+          return plan.writes.length - plan.prefix;
+        });
+      }
       this.storage.insertRealWorldObservation(observation, operation);
-      await this.observeCandidates(tenantId, userId, memory, extraction.candidates);
-    } catch (error) {
-      this.warnShadow("[nemos real-world-events] shadow observation failed", {
-        err: error instanceof Error ? error.message : String(error),
-      });
-    }
+      // Historical candidates and operations were already compared in full. Do not
+      // re-run identity or relation work for a set proven identical to the stored one.
+      if (!unversioned) await this.observeCandidates(tenantId, userId, memory, extraction.candidates);
+      return 0;
+  }
+
+  private historicalPrefix(
+    tenantId: string, userId: string, memory: Memory, extraction: SemanticEventExtractionResult,
+  ): HistoricalPlan | undefined {
+    const { candidates } = extraction;
+    // The storage implementations cap a read at 500. Reserve space for the source
+    // row and one extra candidate so a truncated history cannot satisfy equality.
+    if (candidates.length > HISTORICAL_OBSERVATION_SCAN_LIMIT - 2) return;
+    const access = trustedAccessForMemory(tenantId, userId, memory);
+    const persisted = this.storage.listRealWorldObservations(access, {
+      sourceMemoryId: memory.id, sourceWriteEventId: memory.archival_ref ?? memory.id,
+      includeRetracted: true, limit: candidates.length + 2,
+    }).filter((observation) => observation.source_fragment !== null);
+    if (persisted.length > candidates.length) return;
+    const byId = new Map(persisted.map((observation) => [observation.id, observation]));
+    const eventSeq = this.storage.getEventMetadata(memory.archival_ref ?? memory.id)?.event_seq ?? 0;
+    const writes: RealWorldEventCandidateWrite[] = candidates.map((candidate, index) => {
+      const { observation, operation } = this.candidateObservation(tenantId, userId, memory, candidate, index);
+      const event = buildCandidateEvent(observation, candidate, eventSeq, this.resolverVersion);
+      return { observation, operation, event, revision: eventRevision(event, operation.id), membership: {
+        observation_id: observation.id, event_id: event.id, tenant_id: tenantId, user_id: userId,
+        valid_from_op: operation.id, valid_to_op: null,
+      }, assessments: [], expected_event_revision: null };
+    });
+    if (!writes.slice(0, persisted.length).every(({ observation, operation }) => {
+      const stored = byId.get(observation.id);
+      return stored !== undefined && canonicalJson(stored) === canonicalJson(observation)
+        && canonicalJson(this.storage.getRealWorldEventOperation(access, operation.id)) === canonicalJson(operation);
+    })) return;
+    return { extraction, writes, prefix: persisted.length };
+  }
+
+  private candidateObservation(
+    tenantId: string,
+    userId: string,
+    memory: Memory,
+    candidate: SemanticEventExtractionResult["candidates"][number],
+    index: number,
+  ): { observation: EventObservation; operation: RealWorldEventOperation } {
+    const sourceWriteEventId = memory.archival_ref ?? memory.id;
+    const fragment = semanticObservationFragment(candidate);
+    const idempotencyKey = digest({
+      tenant_id: tenantId, user_id: userId, source_memory_id: memory.id, source_write_event_id: sourceWriteEventId,
+      fragment, event_type: candidate.eventType, action_key: candidate.actionKey,
+      occurrence_ordinal: candidate.occurrenceOrdinal, extractor_version: REAL_WORLD_EVENT_ALPHA30_VERSION,
+    });
+    const observationId = `rwo:${idempotencyKey}`;
+    const observation: EventObservation = {
+      id: observationId,
+      tenant_id: tenantId,
+      user_id: userId,
+      space_id: memory.scope,
+      visibility_key: visibilityKey(memory, userId),
+      source_memory_id: memory.id,
+      source_write_event_id: sourceWriteEventId,
+      source_fragment: fragment,
+      direction: candidate.direction,
+      asserted_event_type: candidate.eventType,
+      asserted_time: candidate.time,
+      asserted_participants: candidate.participants,
+      asserted_attributes: {
+        occurrence_state: candidate.occurrenceState,
+        action_key: candidate.actionKey,
+        predicate: candidate.predicate,
+        subject: candidate.subject,
+        objects: candidate.objects,
+        quantity: candidate.quantity,
+        aliases: candidate.aliases,
+        extraction_channel: candidate.extractionChannel,
+      },
+      occurrence_ordinal: candidate.occurrenceOrdinal,
+      extractor: candidate.extractionChannel === "llm"
+        ? "nemos-structured-semantic-event-candidate"
+        : "nemos-local-semantic-event-candidate",
+      extractor_version: REAL_WORLD_EVENT_ALPHA30_VERSION,
+      source_trust_tier: memory.trust_tier ?? 2,
+      idempotency_key: idempotencyKey,
+      created_at: memory.created_at,
+      retracted_at: null,
+    };
+    return { observation, operation: {
+      id: `rwo-op:${digest({ kind: "APPEND_OBSERVATION", observation_id: observationId })}`,
+      tenant_id: tenantId,
+      user_id: userId,
+      space_id: memory.scope,
+      visibility_key: observation.visibility_key,
+      kind: "APPEND_OBSERVATION",
+      observation_id: observationId,
+      source_memory_id: memory.id,
+      idempotency_key: `append:${idempotencyKey}`,
+      resolver_version: this.resolverVersion,
+      created_at: memory.created_at,
+      payload_json: canonicalJson({ candidate_index: index, occurrence_state: candidate.occurrenceState }),
+    } };
   }
 
   private async observeCandidates(
@@ -239,65 +517,7 @@ export class RealWorldEventShadowObserver {
       ? relationPairBudget(relationConfig.maxPairsPerWrite)
       : 0;
     for (const [index, candidate] of candidates.entries()) {
-      const idempotencyKey = digest({
-        tenant_id: tenantId,
-        user_id: userId,
-        source_memory_id: memory.id,
-        source_write_event_id: sourceWriteEventId,
-        fragment: candidate.fragment,
-        event_type: candidate.eventType,
-        action_key: candidate.actionKey,
-        occurrence_ordinal: candidate.occurrenceOrdinal,
-        extractor_version: REAL_WORLD_EVENT_ALPHA30_VERSION,
-      });
-      const observationId = `rwo:${idempotencyKey}`;
-      const observation: EventObservation = {
-        id: observationId,
-        tenant_id: tenantId,
-        user_id: userId,
-        space_id: memory.scope,
-        visibility_key: visibilityKey(memory, userId),
-        source_memory_id: memory.id,
-        source_write_event_id: sourceWriteEventId,
-        source_fragment: candidate.fragment,
-        direction: candidate.direction,
-        asserted_event_type: candidate.eventType,
-        asserted_time: candidate.time,
-        asserted_participants: candidate.participants,
-        asserted_attributes: {
-          occurrence_state: candidate.occurrenceState,
-          action_key: candidate.actionKey,
-          predicate: candidate.predicate,
-          subject: candidate.subject,
-          objects: candidate.objects,
-          quantity: candidate.quantity,
-          aliases: candidate.aliases,
-          extraction_channel: candidate.extractionChannel,
-        },
-        occurrence_ordinal: candidate.occurrenceOrdinal,
-        extractor: candidate.extractionChannel === "llm"
-          ? "nemos-structured-semantic-event-candidate"
-          : "nemos-local-semantic-event-candidate",
-        extractor_version: REAL_WORLD_EVENT_ALPHA30_VERSION,
-        source_trust_tier: memory.trust_tier ?? 2,
-        idempotency_key: idempotencyKey,
-        created_at: memory.created_at,
-        retracted_at: null,
-      };
-      const operation: RealWorldEventOperation = {
-        id: `rwo-op:${digest({ kind: "APPEND_OBSERVATION", observation_id: observationId })}`,
-        tenant_id: tenantId,
-        user_id: userId,
-        space_id: memory.scope,
-        visibility_key: observation.visibility_key,
-        kind: "APPEND_OBSERVATION",
-        observation_id: observationId,
-        source_memory_id: memory.id,
-        idempotency_key: `append:${idempotencyKey}`,
-        resolver_version: this.resolverVersion,
-        created_at: memory.created_at,
-        payload_json: canonicalJson({ candidate_index: index, occurrence_state: candidate.occurrenceState }),
-      };
+      const { observation, operation } = this.candidateObservation(tenantId, userId, memory, candidate, index);
       const event = buildCandidateEvent(observation, candidate, eventSeq, this.resolverVersion);
       const existingEvents = this.storage.listRealWorldEvents(access);
       if (candidate.occurrenceState === "negated") {

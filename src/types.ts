@@ -1148,6 +1148,8 @@ export interface NemosConfig {
   /** 默认 'default'（spec day-1 多租户字段，自托管单租户用此） */
   tenantId?: string;
   features?: {
+    /** Independent, local evidence extraction over an authorized recall packet. Default off. */
+    keyEvidenceShadow?: { enabled: boolean };
     /**
      * Independent real-world event layer. Defaults to off.
      * Alpha 28 only implements source observations in shadow mode; it does not

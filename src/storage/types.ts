@@ -230,6 +230,14 @@ export interface Storage {
     operation: RealWorldEventOperation,
   ): EventObservation;
   insertRealWorldEventCandidate(write: RealWorldEventCandidateWrite): RealWorldEvent;
+  /** Internal: verify a durable append-only prefix before a historical suffix is restored. */
+  canResumeHistoricalEventProjection?(
+    access: RealWorldObservationAccess,
+    source: EventObservation,
+    operation: RealWorldEventOperation,
+    writes: RealWorldEventCandidateWrite[],
+    prefixLength: number,
+  ): boolean;
   getRealWorldObservation(
     access: RealWorldObservationAccess,
     observationId: string,

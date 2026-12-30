@@ -403,6 +403,78 @@ export class SqliteStorage implements Storage {
     });
   }
 
+  canResumeHistoricalEventProjection(
+    access: RealWorldObservationAccess,
+    source: EventObservation,
+    operation: RealWorldEventOperation,
+    writes: RealWorldEventCandidateWrite[],
+    prefixLength: number,
+  ): boolean {
+    const live = this.get(access.tenantId, access.userId, "archival", source.source_memory_id);
+    if (!live || live.scope !== access.spaceId || visibilityKey(live, access.userId) !== access.visibilityKey
+      || !canView(live.visibility, access.viewer) || live.invalid_at != null || live.expired_at != null
+      || (live.belief_state && live.belief_state !== "active")
+      || this.isStatementSourceRetracted(access.tenantId, access.userId, live.id)
+      || prefixLength < 1 || prefixLength >= writes.length
+      || canonicalJson(this.getRealWorldObservation(access, source.id)) !== canonicalJson(source)) return false;
+
+    const sourceRows = this.db.prepare(`
+      SELECT id FROM real_world_observations WHERE tenant_id=? AND user_id=? AND source_memory_id=?
+      AND source_write_event_id=? LIMIT ?
+    `).all(access.tenantId, access.userId, live.id, source.source_write_event_id, prefixLength + 2) as Array<{ id: string }>;
+    const prefixIds = new Set([source.id, ...writes.slice(0, prefixLength).map((write) => write.observation.id)]);
+    if (sourceRows.length !== prefixIds.size || sourceRows.some(({ id }) => !prefixIds.has(id))) return false;
+
+    const prefixOperations = new Map([operation, ...writes.slice(0, prefixLength).map((write) => write.operation)]
+      .map((item) => [item.id, item]));
+    // Read the journal without joining observations: an orphaned operation is not evidence of a never-written suffix.
+    const operations = this.db.prepare(`
+      SELECT * FROM real_world_event_operations WHERE tenant_id=? AND user_id=?
+      AND (source_memory_id=? OR observation_id IN (SELECT value FROM json_each(?)))
+      LIMIT ?
+    `).all(access.tenantId, access.userId, live.id, JSON.stringify([source.id, ...writes.map((write) => write.observation.id)]),
+      prefixOperations.size + 1);
+    if (operations.length !== prefixOperations.size || operations.some((row) => {
+      const item = this.rowToRealWorldOperation(row);
+      return canonicalJson(item) !== canonicalJson(prefixOperations.get(item.id));
+    })) return false;
+
+    const readObservation = this.db.prepare(`
+      SELECT * FROM real_world_observations WHERE tenant_id=? AND user_id=? AND (id=? OR idempotency_key=?)
+    `);
+    const readMemberships = this.db.prepare(`
+      SELECT * FROM real_world_event_memberships WHERE tenant_id=? AND user_id=? AND (observation_id=? OR event_id=?)
+    `);
+    const readRevisions = this.db.prepare(`
+      SELECT * FROM real_world_event_revisions WHERE tenant_id=? AND user_id=? AND event_id=?
+    `);
+    const readProjection = this.db.prepare(`
+      SELECT space_id, visibility_key, status, event_type, revision, created_at, updated_at, projection_json
+      FROM real_world_events WHERE tenant_id=? AND user_id=? AND id=?
+    `);
+    return writes.every(({ observation, event, revision, membership }, index) => {
+      const observations = readObservation.all(access.tenantId, access.userId, observation.id, observation.idempotency_key);
+      const memberships = readMemberships.all(access.tenantId, access.userId, observation.id, event.id);
+      const revisions = readRevisions.all(access.tenantId, access.userId, event.id);
+      const projection = readProjection.get(access.tenantId, access.userId, event.id) as Record<string, unknown> | undefined;
+      if (index >= prefixLength) {
+        return observations.length === 0 && memberships.length === 0 && revisions.length === 0 && !projection;
+      }
+      if (observations.length !== 1 || canonicalJson(this.rowToRealWorldObservation(observations[0])) !== canonicalJson(observation)) {
+        return false;
+      }
+      return observation.direction === "contradicts"
+        ? !projection && memberships.length === 0 && revisions.length === 0
+        : projection !== undefined && projection.space_id === event.space_id
+          && projection.visibility_key === event.visibility_key && projection.status === event.status
+          && projection.event_type === event.event_type && projection.revision === event.revision
+          && projection.created_at === event.created_at && projection.updated_at === event.updated_at
+          && canonicalJson(JSON.parse(String(projection.projection_json))) === canonicalJson(event)
+          && canonicalJson(memberships) === canonicalJson([membership])
+          && canonicalJson(revisions) === canonicalJson([revision]);
+    });
+  }
+
   getRealWorldObservation(
     access: RealWorldObservationAccess,
     observationId: string,

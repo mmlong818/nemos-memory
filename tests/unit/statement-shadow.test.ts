@@ -174,8 +174,11 @@ test("independent counter-review can verify an out-of-grammar correction with lo
   assert.match(prompts[1], /never whether the claims are true/);
   assert.equal(result.verified?.statementRelation, "corrects");
   assert.equal(result.stage, "semantically_supported");
+  assert.equal(result.disposition, "supported");
   assert.equal(result.mayModifyMemory, false);
-  assert.deepEqual(result.diagnostics, {
+  const { evidenceTrace, ...diagnostics } = result.diagnostics;
+  assert.equal(evidenceTrace?.review.statement?.current.reason, "exact");
+  assert.deepEqual(diagnostics, {
     providerCalls: 2, proposalEvidence: "complete", semantic: { statement: "provider_review", event: "none" }, review: "supported",
     proposalRanges: { current: { start: 0, end: current.text.length }, target: { start: 0, end: target.text.length } },
     reviewEvidence: { statement: { current: { start: 0, end: current.text.length }, target: { start: 0, end: target.text.length } } },
@@ -187,9 +190,6 @@ test("review evidence cannot clip a claim or override an explicit incompatible r
   for (const [revision, makeReview, reason] of [
     ["Correction: The venue is outdoors, not indoors.",
       (text: string) => support("corrects", text.slice(0, text.indexOf(",")), original),
-      "review_statement_evidence_incomplete"],
-    ["Correction: The venue is outdoors, not indoors.",
-      (text: string) => support("corrects", text, "The venue"),
       "review_statement_evidence_incomplete"],
   ] as const) {
     let calls = 0;
@@ -217,6 +217,7 @@ test("review evidence cannot clip a claim or override an explicit incompatible r
   assert.equal(mismatch.verified, null);
   assert.equal(calls, 1);
   assert.equal(mismatch.stage, "disputed");
+  assert.equal(mismatch.disposition, "rejected");
   assert.ok(mismatch.reasons.includes("revision_value_conflict"));
 });
 
@@ -295,13 +296,15 @@ test("a repeated proposal quote is dropped and a repeated review quote never ver
   const second = await run(target.text);
   assert.equal(second.stage, "needs_context");
   assert.equal(second.verified, null);
-  assert.ok(second.reasons.includes("review_statement_evidence_not_located"));
+  assert.equal(first.disposition, "ambiguous");
+  assert.equal(second.disposition, "ambiguous");
+  assert.ok(second.reasons.includes("review_statement_evidence_ambiguous"));
 });
 
 test("a matching entity or repeated assertion cannot ground causality", async () => {
   const text = "The gate was closed.";
   for (const [review, reason] of [
-    [support("causes", "The gate", "The gate"), "review_event_evidence_incomplete"],
+    [support("causes", "The gate", "The gate"), "review_event_independent_relation_missing"],
     [support("causes", text, text), "review_event_independent_relation_missing"],
   ] as const) {
     let calls = 0;
@@ -356,7 +359,7 @@ test("true ambiguity, incomplete evidence and local contradictions never reach t
     ["Correction: The plan is Premium.", "The plan is Basic.", ["The plan is Standard."], "ambiguous_verified_target"],
     ["Correction: The plan is Premium, not Standard.", "The plan is Basic.", [], "correction_disagrees_with_target_value"],
     ["The door is open. The door is not open.", "The door is open.", [], "contradictory_source_claims"],
-    ["Correction: The plan is Premium.", "The plan is Basic.", [], "provider_quotes_incomplete"],
+    ["Correction: The plan is Premium, not Basic.", "The plan is Basic.", [], "provider_quotes_incomplete"],
   ] as const;
   for (const [current, target, alternatives, reason] of cases) {
     let calls = 0;

@@ -1,14 +1,15 @@
 import { parseMemoryTimestamp } from "./memory-time.js";
 import { analyzeStatementShadow } from "./statement-shadow.js";
-import type { StatementAnalysis, StatementAnalysisStage, StatementLink, StatementShadowDiagnostics, StatementSource } from "./statement-shadow.js";
-import { coversStatementPassage, locateStatementQuote } from "./statement-shadow-verifier.js";
+import type { StatementAnalysis, StatementAnalysisDisposition, StatementAnalysisStage, StatementLink, StatementShadowDiagnostics, StatementSource } from "./statement-shadow.js";
+import { locateStatementQuote, resolveStatementEvidence, validateStatementEvidence } from "./statement-shadow-evidence.js";
+import type { StatementEvidencePairTrace, StatementEvidenceTrace } from "./statement-shadow-evidence.js";
 import type { RealWorldObservationAccess, Storage } from "./storage.js";
 import type { StatementReviewClaim } from "./storage/types.js";
 import type { EventMetadata, LLMProvider, Memory, StatementShadowConfig } from "./types.js";
 import { nowIso } from "./utils/id.js";
 import { canView, visibilityKey } from "./visibility.js";
 
-export const STATEMENT_SHADOW_VERSION = "0.7.5-alpha.36";
+export const STATEMENT_SHADOW_VERSION = "0.7.5-alpha.37";
 
 export type StatementProcessingStatus = "pending" | "completed" | "failed";
 export type StatementAnalysisError =
@@ -22,7 +23,7 @@ export interface StatementAnalysisFilter {
   limit?: number;
 }
 
-export interface StatementAnalysisAudit extends Omit<StatementAnalysis, "diagnostics" | "stage" | "mayModifyMemory"> {
+export interface StatementAnalysisAudit extends Omit<StatementAnalysis, "diagnostics" | "stage" | "disposition" | "mayModifyMemory"> {
   sourceId: string;
   conversationId: string;
   eventSeq: number;
@@ -30,6 +31,7 @@ export interface StatementAnalysisAudit extends Omit<StatementAnalysis, "diagnos
   version: string;
   mode: "local" | "llm";
   stage: StatementAnalysisStage;
+  disposition: StatementAnalysisDisposition;
   mayModifyMemory: false;
   processingStatus: StatementProcessingStatus;
   errorCode?: StatementAnalysisError;
@@ -39,7 +41,7 @@ export interface StatementAnalysisAudit extends Omit<StatementAnalysis, "diagnos
     review?: ReviewEvidence;
   };
   /** Compact diagnostics; evidence is kept separately as offsets, never copied text. */
-  diagnostics?: Pick<StatementShadowDiagnostics, "providerCalls" | "proposalEvidence" | "semantic" | "review">;
+  diagnostics?: Pick<StatementShadowDiagnostics, "providerCalls" | "proposalEvidence" | "semantic" | "review" | "evidenceTrace">;
   /** Even independently verified links are diagnostics, not applied changes. */
   status: "proposed" | "invalidated";
 }
@@ -60,7 +62,7 @@ interface StoredLink extends Omit<StatementLink, "currentQuote" | "targetQuote">
 }
 
 export interface StoredStatementAnalysis extends Omit<StatementAnalysisAudit,
-  "status" | "proposal" | "verified" | "stage" | "mayModifyMemory" | "processingStatus" | "evidence"> {
+  "status" | "proposal" | "verified" | "stage" | "disposition" | "mayModifyMemory" | "processingStatus" | "evidence"> {
   tenantId: string;
   userId: string;
   spaceId: string;
@@ -68,6 +70,7 @@ export interface StoredStatementAnalysis extends Omit<StatementAnalysisAudit,
   historyIds: string[];
   groundingPolicy?: number;
   stage?: StatementAnalysisStage;
+  disposition?: StatementAnalysisDisposition;
   mayModifyMemory?: false;
   processingStatus?: StatementProcessingStatus;
   reviewEvidence?: ReviewEvidence;
@@ -81,6 +84,9 @@ const MAX_QUOTE_LENGTH = 2000;
 const GROUNDING_POLICY = 2;
 const diagnosticCode = /^[a-z][a-z0-9_]{0,79}$/;
 const VERIFICATION_EVIDENCE_UNAVAILABLE = "statement_verification_evidence_unavailable";
+const DISPOSITIONS = new Set<StatementAnalysisDisposition>([
+  "supported", "rejected", "ambiguous", "needs_context", "needs_evidence", "review_failed", "none",
+]);
 
 function bounded(value: number | undefined, fallback: number, min: number, max: number): number {
   return typeof value === "number" && Number.isFinite(value)
@@ -118,13 +124,35 @@ function quoteRange(text: string, quote: string): StatementEvidenceRange | null 
 
 function sourceRange(
   text: string, range: StatementEvidenceRange | undefined, requirePassage: boolean,
+  original?: StatementEvidenceRange,
 ): StatementEvidenceRange | null {
   if (!range) return null;
   const { start, end } = range;
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end > text.length || start >= end) return null;
   const located = quoteRange(text, text.slice(start, end));
-  return located?.start === start && located.end === end && (!requirePassage || coversStatementPassage(text, located))
+  return located?.start === start && located.end === end && (!requirePassage || validateStatementEvidence(text, located, original))
     ? located : null;
+}
+
+function sourceTrace(text: string | undefined, trace: StatementEvidenceTrace | undefined): StatementEvidenceTrace | undefined {
+  if (!trace) return undefined;
+  const anchor = text === undefined ? null : sourceRange(text, trace.original, false);
+  if (text !== undefined && anchor) return resolveStatementEvidence(text, text.slice(anchor.start, anchor.end)).trace;
+  // An unresolved candidate can retain a reason, but not source offsets we cannot revalidate.
+  if (["quote_missing", "quote_not_found", "quote_ambiguous", "passage_ambiguous",
+    "passage_out_of_bounds", "scope_marker_omitted"].includes(trace.reason)) {
+    return { completed: false, reason: trace.reason };
+  }
+  return text === undefined ? { completed: false, reason: "quote_missing" } : undefined;
+}
+
+function pairTrace(
+  current: string, target: string | undefined, trace: StatementEvidencePairTrace | undefined,
+): StatementEvidencePairTrace | undefined {
+  if (!trace) return undefined;
+  const left = sourceTrace(current, trace.current);
+  const right = sourceTrace(target, trace.target);
+  return left && right ? { current: left, target: right } : undefined;
 }
 
 function storeLink(
@@ -160,7 +188,7 @@ export function statementAnalysisBase(
   return {
     tenantId: access.tenantId, userId: access.userId, sourceId: memory.id, spaceId: access.spaceId,
     visibilityKey: access.visibilityKey, conversationId, eventSeq: event.event_seq, mode,
-    version: STATEMENT_SHADOW_VERSION, createdAt: nowIso(), stage: "none", mayModifyMemory: false,
+    version: STATEMENT_SHADOW_VERSION, createdAt: nowIso(), stage: "none", disposition: "none", mayModifyMemory: false,
     processingStatus: "pending", intent: "unknown", reasons: [], candidateIds: [], historyIds: [],
     groundingPolicy: GROUNDING_POLICY, proposal: null, verified: null,
   };
@@ -183,6 +211,19 @@ function analysisStage(
   return "none";
 }
 
+function analysisDisposition(
+  stored: StatementAnalysisDisposition | undefined, stage: StatementAnalysisStage, verified: StoredLink | null,
+  rejected: boolean, processing: StatementProcessingStatus,
+): StatementAnalysisDisposition {
+  if (processing === "pending") return "none";
+  if (verified) return "supported";
+  if (rejected || stored === "supported") return "needs_evidence";
+  if (stored && DISPOSITIONS.has(stored)) return stored;
+  if (processing === "failed") return "review_failed";
+  if (stage === "disputed") return "rejected";
+  return stage === "needs_context" ? "needs_context" : "none";
+}
+
 function validateAuditEvidence(
   proposal: StoredLink | null, link: StoredLink | null, evidence: ReviewEvidence | undefined,
   diagnostics: StoredStatementAnalysis["diagnostics"], current: StatementSource,
@@ -190,13 +231,21 @@ function validateAuditEvidence(
 ) {
   const target = proposal && candidates.get(proposal.targetId);
   const validate = (currentRange: StatementEvidenceRange | undefined, targetRange: StatementEvidenceRange | undefined,
-    requirePassage: boolean): StatementEvidenceLocation | undefined => {
+    requirePassage: boolean, trace?: StatementEvidencePairTrace): StatementEvidenceLocation | undefined => {
     if (!target) return undefined;
-    const left = sourceRange(current.text, currentRange, requirePassage);
-    const right = sourceRange(target.text, targetRange, requirePassage);
+    const left = sourceRange(current.text, currentRange, requirePassage, trace?.current.original);
+    const right = sourceRange(target.text, targetRange, requirePassage, trace?.target.original);
     return left && right ? { current: left, target: right } : undefined;
   };
   const proposed = proposal && validate(proposal.currentRange, proposal.targetRange, false) ? proposal : null;
+  const trace = diagnostics?.evidenceTrace;
+  const proposalTrace = pairTrace(current.text, target?.text, trace?.proposal);
+  const proposalComplete = !!proposed && diagnostics?.proposalEvidence === "complete"
+    && !!validate(proposed.currentRange, proposed.targetRange, true, proposalTrace);
+  const axesTrace = {
+    statement: pairTrace(current.text, target?.text, trace?.review?.statement),
+    event: pairTrace(current.text, target?.text, trace?.review?.event),
+  };
   const semantic: StatementShadowDiagnostics["semantic"] = { statement: "none", event: "none" };
   const reviewEvidence: ReviewEvidence = {};
   let selected: StatementEvidenceLocation | undefined;
@@ -207,9 +256,10 @@ function validateAuditEvidence(
     const source = diagnostics?.semantic?.[axis];
     const relation = link?.[key];
     const item = evidence?.[axis];
-    if (link && proposed && link.targetId === proposed.targetId && relation !== "unknown" && relation === proposed[key]) {
+    if (link && proposed && proposalComplete && link.targetId === proposed.targetId
+      && relation !== "unknown" && relation === proposed[key]) {
       if (source === "provider_review") {
-        const range = validate(item?.current, item?.target, true);
+        const range = validate(item?.current, item?.target, true, axesTrace[axis]);
         if (range) {
           semantic[axis] = source;
           reviewEvidence[axis] = range;
@@ -217,7 +267,7 @@ function validateAuditEvidence(
           continue;
         }
       } else if (source === "local" && axis === "statement") {
-        const range = validate(link.currentRange, link.targetRange, false);
+        const range = validate(link.currentRange, link.targetRange, !!proposalTrace, proposalTrace);
         if (range) {
           semantic[axis] = source;
           selected = range;
@@ -234,10 +284,20 @@ function validateAuditEvidence(
     eventRelation: semantic.event === "none" ? "unknown" : link.eventRelation,
   } : null;
   const reviewed = Object.keys(reviewEvidence).length ? reviewEvidence : undefined;
-  const compact = diagnostics && { ...diagnostics, semantic };
+  const compact = diagnostics && {
+    providerCalls: diagnostics.providerCalls, proposalEvidence: diagnostics.proposalEvidence, semantic, review: diagnostics.review,
+    ...(proposalTrace || axesTrace.statement || axesTrace.event ? { evidenceTrace: {
+      ...(proposalTrace ? { proposal: proposalTrace } : {}),
+      review: {
+        ...(axesTrace.statement ? { statement: axesTrace.statement } : {}),
+        ...(axesTrace.event ? { event: axesTrace.event } : {}),
+      },
+    } } : {}),
+  };
   if (compact && rejectedReview) compact.review = reviewed ? "partial" : "rejected";
   if (compact && proposal && !proposed) compact.proposalEvidence = "rejected";
-  return { proposal: proposed, verified, reviewEvidence: reviewed, rejected,
+  if (compact && proposed && !proposalComplete) compact.proposalEvidence = "grounded";
+  return { proposal: proposed, verified, reviewEvidence: reviewed, rejected, proposalComplete,
     diagnostics: compact };
 }
 
@@ -331,7 +391,7 @@ export async function observeStatementShadow(
   if (shutdown?.aborted) return;
   const eligible = new Set(history.map((source) => source.id));
   const candidateIds = [...new Set(result.candidateIds)].filter((id) => eligible.has(id));
-  const { providerCalls, proposalEvidence, semantic, review } = result.diagnostics;
+  const { providerCalls, proposalEvidence, semantic, review, evidenceTrace } = result.diagnostics;
   // Recheck the whole supplied history after the async model call: its contents may
   // have influenced the result even when a particular source did not make the shortlist.
   storage.transaction(() => {
@@ -342,13 +402,16 @@ export async function observeStatementShadow(
     }
     const ids = new Set(candidateIds);
     const candidates = new Map(history.filter(({ id }) => ids.has(id)).map((source) => [source.id, source]));
-    const { proposal, verified, reviewEvidence, diagnostics, rejected } = validateAuditEvidence(
+    const { proposal, verified, reviewEvidence, diagnostics, rejected, proposalComplete } = validateAuditEvidence(
       storeLink(result.proposal, current, candidates), storeLink(result.verified, current, candidates),
-      result.diagnostics.reviewEvidence, { providerCalls, proposalEvidence, semantic, review }, current, candidates,
+      result.diagnostics.reviewEvidence, { providerCalls, proposalEvidence, semantic, review, evidenceTrace }, current, candidates,
     );
     const errorCode = analysisError(result.reasons);
     const reasons = verificationReasons(result.reasons.filter((reason) => diagnosticCode.test(reason))
       .slice(0, rejected ? 15 : 16), diagnostics, rejected);
+    const stage = analysisStage(proposalComplete || result.stage === "disputed" || result.stage === "needs_context"
+      ? result.stage : undefined, proposal, verified);
+    const processingStatus = errorCode ? "failed" : "completed";
     const record: StoredStatementAnalysis = {
       ...base,
       intent: diagnosticCode.test(result.intent) ? result.intent : "unknown",
@@ -358,8 +421,8 @@ export async function observeStatementShadow(
       ...(errorCode ? { errorCode } : {}),
       candidateIds,
       historyIds: history.map(({ id }) => id),
-      proposal, verified, stage: analysisStage(result.stage, proposal, verified),
-      processingStatus: errorCode ? "failed" : "completed",
+      proposal, verified, stage, processingStatus,
+      disposition: analysisDisposition(result.disposition, stage, verified, rejected, processingStatus),
     };
     if (claim) {
       const { createdAt: _createdAt, ...outcome } = record;
@@ -381,19 +444,22 @@ export function listStatementAnalyses(
     const candidates = new Map<string, StatementSource>();
     const base = { sourceId, conversationId, eventSeq, version, createdAt, mode, mayModifyMemory: false as const,
       processingStatus: row.processingStatus ?? "completed" as const };
-    const invalidated = (reason: string): StatementAnalysisAudit[] => [{
-      ...base, status: "invalidated", stage: "none", intent: "unknown", candidateIds: [],
+    const invalidated = (reason: string, processingStatus = base.processingStatus): StatementAnalysisAudit[] => [{
+      ...base, processingStatus, status: "invalidated", stage: "none", disposition: "none", intent: "unknown", candidateIds: [],
       proposal: null, verified: null, reasons: [reason],
     }];
     if (row.groundingPolicy !== GROUNDING_POLICY) return invalidated("statement_grounding_policy_changed");
     if (row.invalidatedReason) return invalidated(row.invalidatedReason);
+    if (version !== STATEMENT_SHADOW_VERSION && base.processingStatus === "pending") {
+      return invalidated("statement_analysis_version_retired", "failed");
+    }
     const candidateIds = new Set(row.candidateIds);
     for (const id of row.historyIds) {
       const source = loadSource(storage, id, access, conversationId);
       if (!source) return invalidated("statement_history_unavailable");
       if (candidateIds.has(id)) candidates.set(id, source);
     }
-    const { proposal, verified, reviewEvidence, diagnostics, rejected } = validateAuditEvidence(
+    const { proposal, verified, reviewEvidence, diagnostics, rejected, proposalComplete } = validateAuditEvidence(
       row.proposal, row.verified, row.reviewEvidence, row.diagnostics, current, candidates,
     );
     const evidence = {
@@ -402,7 +468,10 @@ export function listStatementAnalyses(
       ...(reviewEvidence ? { review: reviewEvidence } : {}),
     };
     const reasons = verificationReasons(row.reasons, diagnostics, rejected);
-    return [{ ...base, status: "proposed", stage: analysisStage(row.stage, proposal, verified),
+    const stage = analysisStage(proposalComplete || row.stage === "disputed" || row.stage === "needs_context"
+      ? row.stage : undefined, proposal, verified);
+    return [{ ...base, status: "proposed", stage,
+      disposition: analysisDisposition(row.disposition, stage, verified, rejected, base.processingStatus),
       intent: row.intent, candidateIds: row.candidateIds, reasons,
       ...(row.errorCode ? { errorCode: row.errorCode } : {}),
       ...(Object.keys(evidence).length ? { evidence } : {}),

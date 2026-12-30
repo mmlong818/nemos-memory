@@ -22,7 +22,7 @@ function range(text: string, quote: string) {
   return { start, end: start + quote.length };
 }
 
-async function seed(storage: StorageConfig) {
+async function seed(storage: StorageConfig, completeQuotes = false) {
   const config: NemosConfig = { storage, embedding: { provider: "none" }, worker: { manualWorker: true },
     llm: { provider: "custom", name: "stub", async chat() { throw new Error("Unexpected default provider call"); } } };
   const nemos = new Nemos(config);
@@ -38,9 +38,10 @@ async function seed(storage: StorageConfig) {
       name: "stub",
       async chat() {
         if (++calls === 1) return JSON.stringify({ targetId: "s1", statementRelation: "corrects", eventRelation: "causes",
-          currentQuote: correction, targetQuote: priorClaim });
+          currentQuote: completeQuotes ? "venue is outdoors" : correction, targetQuote: priorClaim });
         return JSON.stringify({
-          statement: { verdict: "supported", relation: "corrects", current: { quote: correction }, target: { quote: priorClaim } },
+          statement: { verdict: "supported", relation: "corrects", current: { quote: correction },
+            target: { quote: completeQuotes ? "venue is indoors" : priorClaim } },
           event: { verdict: "supported", relation: "causes", current: { quote: cause }, target: { quote: effect } },
         });
       },
@@ -55,7 +56,7 @@ async function seed(storage: StorageConfig) {
 
 test("SQLite persists distinct proposal and per-axis review evidence without storing original text", async () => {
   const dir = await mkdtemp(join(tmpdir(), "nemos-statement-evidence-"));
-  const fixture = await seed({ type: "sqlite", path: join(dir, "memory.db") }).catch(async (error: unknown) => {
+  const fixture = await seed({ type: "sqlite", path: join(dir, "memory.db") }, true).catch(async (error: unknown) => {
     await rm(dir, { recursive: true, force: true });
     throw error;
   });
@@ -69,10 +70,19 @@ test("SQLite persists distinct proposal and per-axis review evidence without sto
     assert.deepEqual(row.evidence?.proposal, proposal);
     assert.deepEqual(row.evidence?.review, { statement: proposal, event });
     assert.equal(row.stage, "semantically_supported");
+    assert.equal(row.disposition, "supported");
+    assert.equal(row.mayModifyMemory, false);
+    assert.deepEqual(row.diagnostics?.evidenceTrace?.proposal?.current, {
+      original: range(currentText, "venue is outdoors"), actual: proposal.current, completed: true, reason: "completed_sentence",
+    });
+    assert.deepEqual(row.diagnostics?.evidenceTrace?.review.statement?.target, {
+      original: range(targetText, "venue is indoors"), actual: proposal.target, completed: true, reason: "completed_sentence",
+    });
     assert.equal(row.verified?.statementRelation, "corrects");
     assert.equal(row.verified?.eventRelation, "causes");
     const [stored] = nemos.raw().storage.listStatementAnalysisRecords(access, filter, 1);
     assert.deepEqual(stored.reviewEvidence?.event, event);
+    assert.equal(stored.disposition, "supported");
     const serialized = JSON.stringify(stored);
     for (const quote of [correction, priorClaim, cause, effect]) assert.ok(!serialized.includes(quote));
 
@@ -85,6 +95,8 @@ test("SQLite persists distinct proposal and per-axis review evidence without sto
     assert.equal(invalidated.proposal, null);
     assert.equal(invalidated.verified, null);
     assert.equal(invalidated.evidence, undefined);
+    assert.equal(invalidated.diagnostics?.evidenceTrace, undefined);
+    assert.equal(invalidated.disposition, "none");
   } finally {
     await nemos.close();
     await rm(dir, { recursive: true, force: true });
@@ -126,11 +138,39 @@ test("readback suppresses unsupported axes for missing, invalid, repeated, or cl
     reviewEvidence = {};
     const [row] = listStatementAnalyses(storage, access, filter);
     assert.equal(row.stage, "grounded");
+    assert.equal(row.disposition, "needs_evidence");
     assert.equal(row.verified, null);
     assert.equal(row.evidence?.verified, undefined);
     assert.equal(row.evidence?.review, undefined);
     assert.ok(row.evidence?.proposal);
     assert.equal(row.diagnostics?.review, "rejected");
+    t.mock.method(storage, "listStatementAnalysisRecords", () => [{ ...stored, proposal: {
+      ...stored.proposal!, currentRange: range(currentText, "venue is outdoors"),
+    } }]);
+    const [clipped] = listStatementAnalyses(storage, access, filter);
+    assert.equal(clipped.stage, "proposed");
+    assert.equal(clipped.disposition, "needs_evidence");
+    assert.equal(clipped.verified, null);
+  } finally {
+    await nemos.close();
+  }
+});
+
+test("retired pending audit rows cannot masquerade as active jobs or shadow a current result", async () => {
+  const { nemos, access, filter } = await seed({ type: "memory" });
+  try {
+    const storage = nemos.raw().storage;
+    const [current] = storage.listStatementAnalysisRecords(access, filter, 1);
+    storage.insertStatementAnalysis({ ...current, version: "0.7.5-alpha.36",
+      disposition: undefined, processingStatus: "pending" });
+    const [latest, retired] = listStatementAnalyses(storage, access, filter);
+    assert.equal(latest.disposition, "supported");
+    assert.equal(retired.status, "invalidated");
+    assert.equal(retired.processingStatus, "failed");
+    assert.deepEqual(retired.reasons, ["statement_analysis_version_retired"]);
+    assert.equal(retired.disposition, "none");
+    assert.equal(retired.verified, null);
+    assert.equal(retired.evidence, undefined);
   } finally {
     await nemos.close();
   }

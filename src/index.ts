@@ -16,6 +16,13 @@ export { SqliteStorage, InMemoryStorage } from "./storage.js";
 // 公开类
 export { Nemos } from "./nemos.js";
 export { UserMemory } from "./user-memory.js";
+export type {
+  KeyEvidenceShadowFragment,
+  KeyEvidenceShadowIntent,
+  KeyEvidenceShadowOptions,
+  KeyEvidenceShadowResult,
+  KeyEvidenceShadowStatus,
+} from "./key-evidence-shadow.js";
 export {
   REAL_WORLD_EVENT_ALPHA29_VERSION,
   REAL_WORLD_EVENT_PROJECTION_VERSION,
@@ -64,12 +71,19 @@ export {
 export {
   analyzeStatementShadow,
   type StatementAnalysis,
+  type StatementAnalysisDisposition,
   type StatementAnalysisStage,
   type StatementLink,
   type StatementShadowDiagnostics,
   type StatementShadowOptions,
+  type StatementShadowResult,
   type StatementSource,
 } from "./statement-shadow.js";
+export type {
+  StatementEvidencePairTrace,
+  StatementEvidenceReason,
+  StatementEvidenceTrace,
+} from "./statement-shadow-evidence.js";
 export {
   STATEMENT_SHADOW_VERSION,
   type StatementAnalysisAudit,

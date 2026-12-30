@@ -306,7 +306,9 @@ function sourceEventDate(text: string): string | undefined {
 }
 
 /** Require an asserted relation cue, not a full local reconstruction of event semantics. */
-export function eventEvidenceFailure(current: string, target: string, relation: string): string | null {
+export function eventEvidenceFailure(
+  current: string, target: string, relation: string,
+): "independent_relation_missing" | "independent_relation_conflict" | null {
   const left = canonical(trimEvidence(current));
   const right = canonical(trimEvidence(target));
   if (left === right || NON_ASSERTED_EVENT.test(left) || NON_ASSERTED_EVENT.test(right)) return "independent_relation_missing";

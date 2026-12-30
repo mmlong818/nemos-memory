@@ -183,6 +183,21 @@ const rows = audit.listStatementAnalyses(access, { sourceId: archivalId });
 
 SQLite 只有在匹配策略运行时才能续跑；已过期的租约可以接管，实例如果空闲且已停止轮询，需要显式 flush 或重开。没有稳定策略 ID 的 custom 实例崩溃后不可接管。旧版无策略标识的任务只标为失效，不迁移到任何 provider。崩溃时已发送的请求可能由同策略重试，但同一来源和分析版本只保留一条结果。内存存储在关闭后不保留任务。
 
+陈述审计的 `disposition` 与 `stage` 分开：它区分 `supported`、`rejected`、`ambiguous`、`needs_context`、`needs_evidence`、`review_failed` 和 `none`，不替换旧的 `stage` 或 `processingStatus`。`diagnostics.evidenceTrace` 记录提议或各轴复核的原始引用范围、实际范围、是否补全及原因码，不存额外原文。升级后，同一来源的新结果优先于旧版本；仍处于待处理的旧版本审计不会显示为当前可处理任务。
+
+## 关键证据旁路
+
+`features.keyEvidenceShadow.enabled` 默认关闭。开启后，在同一个 `UserMemory` 句柄上把一次真实 `recall()` 返回的原始 `packet` 交给 `recallKeyEvidenceShadow(packet, options?)`；复制、反序列化的包或其他句柄签发的包不可用。此旁路不重跑召回，不调用模型或嵌入，不变更原 `packet`、读者文本或排序。
+
+```ts
+const packet = await user.recall(query, { viewer, entities: ["Copper relay", "Bronze relay"] });
+const shadow = user.recallKeyEvidenceShadow(packet, { viewer, maxChars: 700, maxFragments: 4 });
+```
+
+候选只来自正式召回命中项及其调用当时已授权的同源归档。旁路再次检查当前授权、scope、时间范围和撤销状态；需要 team、agent 或 storyline 权限时，应用必须重新提供当前可信 `viewer`，晚到的新增权限不能扩大原包。敏感原文不参加旁路。返回的文本是原文切片，`start/end` 为 UTF-16 半开区间；默认最多 900 个字符、4 片，分别上限 2400、8。`includeAdjacent: false` 可禁用同段相邻句。
+
+`coverage` 是候选对比项、指标和时间锚点的覆盖情况，不是答案、总额或排序结论。`partial` 表示覆盖不全，`no_evidence` 表示没有足够证据；不会用不相干原文补齐。`entities` 可用于明确比较对象。
+
 ## 关闭
 
 ```typescript

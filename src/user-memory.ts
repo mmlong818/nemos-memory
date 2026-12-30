@@ -10,6 +10,8 @@ import { enrichIngestionDerived } from "./ingestion-enrichment.js";
 import { applyDerivedQualityPolicy } from "./derived-quality.js";
 import { acquireExtractionLease } from "./extraction-lease.js";
 import { RecallService, RecallTraceStore } from "./recall.js";
+import { captureKeyEvidenceGrant, keyEvidenceShadowResult } from "./key-evidence-shadow.js";
+import type { KeyEvidenceGrant, KeyEvidenceShadowOptions, KeyEvidenceShadowResult } from "./key-evidence-shadow.js";
 import { resolveScenario } from "./prompts.js";
 import { DEFAULT_PERSPECTIVES } from "./perspectives.js";
 import type { EmbeddingProvider } from "./types.js";
@@ -80,6 +82,8 @@ import { newId, newPrefixedId, nowIso } from "./utils/id.js";
 import { normalizeScopeRef, normalizeVisibility } from "./visibility.js";
 
 export class UserMemory {
+  private readonly keyEvidenceGrants = new WeakMap<MemoryPacket, KeyEvidenceGrant>();
+
   constructor(
     private readonly storage: Storage,
     private readonly llm: LLMProvider,
@@ -580,6 +584,11 @@ export class UserMemory {
   }
 
   async recall(query: string, options: RecallOptions = {}): Promise<MemoryPacket> {
+    const shadowOptions = this.config.features?.keyEvidenceShadow?.enabled ? {
+      ...options,
+      ...(options.viewer ? { viewer: { ...options.viewer, teamIds: [...(options.viewer.teamIds ?? [])] } } : {}),
+      ...(options.entities ? { entities: [...options.entities] } : {}),
+    } : undefined;
     const service = new RecallService({
       storage: this.storage,
       embedding: this.embedding,
@@ -605,7 +614,24 @@ export class UserMemory {
     if (!packet.reliable && query.trim() && !options.includeSensitive && !options.sensitiveOnly) {
       this.log("info", "[nemos] recall returned no reliable memory", { trace_id: packet.trace_id });
     }
+    if (shadowOptions) {
+      try {
+        const grant = this.storage.transaction(() =>
+          captureKeyEvidenceGrant(this.storage, this.tenantId, this.userId, packet, shadowOptions));
+        if (grant) this.keyEvidenceGrants.set(packet, grant);
+      } catch {
+        // Evidence metadata is optional and must not fail normal recall.
+      }
+    }
     return packet;
+  }
+
+  /** Inspect only sources authorized by an actual recall on this UserMemory handle. */
+  recallKeyEvidenceShadow(packet: MemoryPacket, options: KeyEvidenceShadowOptions = {}): KeyEvidenceShadowResult {
+    const enabled = this.config.features?.keyEvidenceShadow?.enabled === true;
+    const grant = this.keyEvidenceGrants.get(packet);
+    const read = () => keyEvidenceShadowResult(this.storage, this.tenantId, this.userId, enabled, grant, options);
+    return enabled && grant ? this.storage.transaction(read) : read();
   }
 
   async explainRecall(traceId: string): Promise<RecallTrace> {

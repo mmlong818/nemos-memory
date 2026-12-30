@@ -2,12 +2,12 @@ import { createHash } from "node:crypto";
 import { canonicalJson } from "./claims.js";
 import { extractEventCandidates, type ExtractedEventCandidate } from "./real-world-event-alpha29.js";
 import {
-  GROUNDING_ALIAS_KEYS,
   canonicalPredicateKey,
   groundedOccurrenceState,
   makeGroundingAliases,
   type GroundedSubjectResolution,
 } from "./real-world-event-grounding.js";
+import { compareText, locateQuote, quoteCore, sourceQuote, stabilizeCandidates, type ExtractionEntry } from "./real-world-event-extraction-stability.js";
 import type {
   EventOccurrenceState,
   EventParticipant,
@@ -127,7 +127,11 @@ function civilTime(
 function anchorDate(memory: Memory): { date: string; time: string; source: "event_at" | "valid_at" } | null {
   for (const [source, value] of [["event_at", memory.event_at], ["valid_at", memory.valid_at]] as const) {
     if (value && /^\d{4}-\d{2}-\d{2}/.test(value)) {
-      return { date: value.slice(0, 10), time: value, source };
+      const date = value.slice(0, 10);
+      const parsed = new Date(`${date}T00:00:00Z`);
+      if (Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date) {
+        return { date, time: value, source };
+      }
     }
   }
   return null;
@@ -139,53 +143,45 @@ function shiftDate(date: string, days: number): string {
   return at.toISOString().slice(0, 10);
 }
 
-function extractGroundedTime(evidence: string, memory: Memory, requested?: string | null): EventTime {
-  if (requested && !evidence.includes(requested)) return emptyTime();
-  const explicit: Array<{ text: string; date: string; precision: EventTime["precision"] }> = [];
-  for (const match of evidence.matchAll(/\b(20\d{2})-(0[1-9]|1[0-2])-([0-2]\d|3[01])\b/g)) {
-    explicit.push({ text: match[0], date: `${match[1]}-${match[2]}-${match[3]}`, precision: "day" });
+function extractGroundedTime(evidence: string, memory: Memory, requested?: string): {
+  time: EventTime;
+  recognizedRequest: boolean;
+  ambiguous?: true;
+  singleMentionAt?: number;
+} {
+  const mentions: Array<{ text: string; index: number; time: EventTime }> = [];
+  for (const [pattern, precision] of [
+    [/(?<!\d)(20\d{2})-(\d{2})-(\d{2})(?!\d)/g, "day"],
+    [/(?<!\d)(20\d{2})年(\d{1,2})月(\d{1,2})(?:日|号)?(?!\d)/g, "day"],
+    [/(?<!\d)(20\d{2})-(\d{2})(?!\d|-\d)/g, "month"],
+    [/(?<!\d)(20\d{2})年(\d{1,2})月(?!\d)/g, "month"],
+    [/(?<![\p{L}\p{N}])(20\d{2})(?![-\p{L}\p{N}])/gu, "year"],
+    [/(?<!\d)(20\d{2})年(?!\d{1,2}月)/g, "year"],
+  ] as const) {
+    for (const match of evidence.matchAll(pattern)) {
+      const date = `${match[1]}-${(match[2] ?? "1").padStart(2, "0")}-${(match[3] ?? "1").padStart(2, "0")}`;
+      mentions.push({ text: match[0], index: match.index, time: civilTime(date, precision, "explicit", match[0]) });
+    }
   }
-  for (const match of evidence.matchAll(/(20\d{2})年(1[0-2]|0?[1-9])月(3[01]|[12]\d|0?[1-9])日?/g)) {
-    explicit.push({
-      text: match[0],
-      date: `${match[1]}-${String(Number(match[2])).padStart(2, "0")}-${String(Number(match[3])).padStart(2, "0")}`,
-      precision: "day",
-    });
-  }
-  if (explicit.length > 1 && new Set(explicit.map((item) => item.date)).size > 1) return emptyTime();
-  if (explicit[0]) return civilTime(explicit[0].date, explicit[0].precision, "explicit", explicit[0].text);
-
-  const month = evidence.match(/\b(20\d{2})-(0[1-9]|1[0-2])\b/)
-    ?? evidence.match(/(20\d{2})年(1[0-2]|0?[1-9])月/);
-  if (month) {
-    return civilTime(
-      `${month[1]}-${String(Number(month[2])).padStart(2, "0")}-01`,
-      "month",
-      "explicit",
-      month[0],
-    );
-  }
-  const year = evidence.match(/(?<!\d)(20\d{2})(?![-年\d])/) ?? evidence.match(/(20\d{2})年(?!\d{1,2}月)/);
-  if (year) return civilTime(`${year[1]}-01-01`, "year", "explicit", year[0]);
-
-  const relative = evidence.match(/\b(day before yesterday|yesterday|today|tomorrow)\b/i)
-    ?? evidence.match(/前天|昨天|今天|明天/);
-  if (relative) {
-    const anchor = anchorDate(memory);
-    if (!anchor) return emptyTime(relative[0]);
-    const normalized = relative[0].toLowerCase();
+  const anchor = anchorDate(memory);
+  for (const match of evidence.matchAll(/\b(day before yesterday|yesterday|today|tomorrow)\b|前天|昨天|今天|明天/gi)) {
+    const normalized = match[0].toLowerCase();
     const delta = normalized === "day before yesterday" || normalized === "前天"
       ? -2 : normalized === "yesterday" || normalized === "昨天"
         ? -1 : normalized === "tomorrow" || normalized === "明天" ? 1 : 0;
-    return civilTime(
-      shiftDate(anchor.date, delta),
-      "day",
-      "contextual",
-      relative[0],
-      { time: anchor.time, source: anchor.source },
-    );
+    const time = anchor ? civilTime(shiftDate(anchor.date, delta), "day", "contextual", match[0], anchor) : emptyTime(match[0]);
+    mentions.push({ text: match[0], index: match.index, time });
   }
-  return emptyTime();
+  const recognizedRequest = requested === undefined || mentions.some(({ text }) => text === requested);
+  mentions.sort((a, b) => a.index - b.index);
+  const first = mentions[0];
+  if (!first) return { time: emptyTime(), recognizedRequest };
+  const interval = (time: EventTime): string => canonicalJson([time.start, time.end, time.precision]);
+  if (mentions.some(({ time }) => interval(time) !== interval(first.time))) {
+    return { time: emptyTime(), recognizedRequest, ambiguous: true };
+  }
+  const best = mentions.find(({ time }) => time.resolution === "explicit") ?? first;
+  return { time: best.time, recognizedRequest, ...(mentions.length === 1 ? { singleMentionAt: first.index } : {}) };
 }
 
 function stateFromEvidence(
@@ -201,10 +197,13 @@ function stateFromEvidence(
 }
 
 function quantityFromEvidence(evidence: string, supplied?: number): number | null {
-  const en = evidence.match(/\b(\d{1,3})\s+times?\b/i);
-  const zh = evidence.match(/([一二两三四五六七八九十]|\d{1,3})次/);
   const words: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
-  const grounded = en ? Number(en[1]) : zh ? (words[zh[1]!] ?? Number(zh[1])) : 1;
+  const counts = new Set([
+    ...Array.from(evidence.matchAll(/\b(\d+)\s+times?\b/gi), (match) => Number(match[1])),
+    ...Array.from(evidence.matchAll(/([零〇一二两三四五六七八九十百千万亿]+|\d+)次/g), (match) => words[match[1]!] ?? Number(match[1])),
+  ]);
+  if (counts.size > 1) return null;
+  const grounded = counts.values().next().value ?? 1;
   if (!Number.isInteger(grounded) || grounded < 1 || grounded > 100) return null;
   if (supplied !== undefined && supplied !== grounded) return null;
   return grounded;
@@ -261,24 +260,13 @@ function aliases(labels: string[]): Record<string, string[]> {
   return result;
 }
 
-function subjectRelationGrounded(evidence: string, subject: string, surface: string): boolean {
-  const subjectAt = evidence.indexOf(subject);
-  const predicateAt = evidence.toLocaleLowerCase().indexOf(surface.toLocaleLowerCase());
+function subjectRelationGrounded(evidence: string, subject: RegExpExecArray, predicateAt: number, predicateLength: number): boolean {
+  const subjectAt = subject.index;
   if (subjectAt < 0 || predicateAt < 0) return false;
-  if (subjectAt <= predicateAt) return true;
-  const between = evidence.slice(predicateAt + surface.length, subjectAt);
+  if (subjectAt + subject[0].length <= predicateAt) return true;
+  if (subjectAt < predicateAt + predicateLength) return false;
+  const between = evidence.slice(predicateAt + predicateLength, subjectAt);
   return /\bby\s*$/i.test(between) || /(?:由|被)\s*$/.test(between);
-}
-
-function exactQuoteLocation(content: string, evidence: string): {
-  span: { start: number; end: number } | null;
-  code: "evidence_not_exact" | "evidence_not_unique" | null;
-} {
-  if (!evidence) return { span: null, code: "evidence_not_exact" };
-  const start = content.indexOf(evidence);
-  if (start < 0) return { span: null, code: "evidence_not_exact" };
-  if (content.indexOf(evidence, start + 1) >= 0) return { span: null, code: "evidence_not_unique" };
-  return { span: { start, end: start + evidence.length }, code: null };
 }
 
 function rawShapeError(raw: RawSemanticCandidate): string | null {
@@ -297,105 +285,90 @@ function rawShapeError(raw: RawSemanticCandidate): string | null {
   return null;
 }
 
-function nonAssertive(evidence: string): boolean {
-  return /[?？]\s*$/.test(evidence) || /\b(?:if|whether|maybe|perhaps)\b/i.test(evidence) || /如果|假如|是否|也许|可能会/.test(evidence);
+function nonAssertive(evidence: string, historical = false): boolean {
+  return /[?？]\s*$/.test(evidence) || /\b(?:if|whether|maybe|perhaps)\b/i.test(evidence)
+    || /如果|假如|是否|也许|可能会/.test(evidence) || (!historical && /もし/.test(evidence));
 }
 
-function sameSpan(left: SemanticEventCandidate, right: SemanticEventCandidate): boolean {
-  if (left.fragment.start === right.fragment.start && left.fragment.end === right.fragment.end) return true;
-  const normalizeQuote = (value: string): string => value.trim().replace(/[.!?。！？]+$/u, "").trim();
-  return normalizeQuote(left.evidence) === normalizeQuote(right.evidence);
+function questionSuffix(content: string, end: number): boolean {
+  return /^[^\S\r\n]*[?？]/u.test(content.slice(end));
 }
 
-function sameEventKind(left: SemanticEventCandidate, right: SemanticEventCandidate): boolean {
-  return left.eventType === right.eventType
-    || left.predicate === right.predicate;
-}
+const clauseTimeToken = /(?:20\d{2}(?:-\d{2}(?:-\d{2})?)?|[Dd]ay before yesterday|[Yy]esterday|[Tt]oday|[Tt]omorrow)/;
+const coordinatedTimeLead = `(?:(?:[Oo]n|[Ii]n)[^\\S\\r\\n]+)?${clauseTimeToken.source}(?:[^\\S\\r\\n]*[,，][^\\S\\r\\n]*|[^\\S\\r\\n]+)`;
+const coordinatedSubject = /(?:[A-Z][a-z]+|[Ii]|[Ww]e|[Tt]hey|[Hh]e|[Ss]he)[^\S\r\n]+/;
+const coordinator = /(?:[,，][^\S\r\n]*|[^\S\r\n]+)(?:and|but|yet|then)[^\S\r\n]+/;
+const actionClauseBoundaries = new RegExp([
+  /[\r\n;；!?！？。]|\.(?=\s|$)|[,，]\s*(?:(?:[Bb]ut|[Yy]et|[Tt]hen)\b|随后|接着|然后|但是|不过)/.source,
+  // A time lead belongs to the next action only when a subject and action follow it.
+  `${coordinator.source}(?=(?:${coordinatedTimeLead})?${coordinatedSubject.source}(?!(?:on|in|at|by|with|for|to|yesterday|today|tomorrow)\\b)[a-z])`,
+  `[,，]\\s*(?=${coordinatedSubject.source}[a-z]+(?:ed|ing)\\b)`,
+].join("|"), "gu");
+const unboundCoordinatedTime = new RegExp(`${coordinator.source}(?=${coordinatedTimeLead})`, "iu");
+const leadingRangeStart = new RegExp(`\\bbetween\\s+${clauseTimeToken.source}\\s*$`, "iu");
+const leadingRangeEnd = new RegExp(`^${clauseTimeToken.source}(?=\\s|[,，])`, "iu");
 
-function candidateConflict(left: SemanticEventCandidate, right: SemanticEventCandidate): boolean {
-  if (left.occurrenceState !== right.occurrenceState || left.quantity !== right.quantity) return true;
-  if (left.time.start && right.time.start && left.time.start !== right.time.start) return true;
-  if (left.time.end && right.time.end && left.time.end !== right.time.end) return true;
-  return false;
-}
-
-function fusionRelation(
-  existing: SemanticEventCandidate[],
-  candidate: SemanticEventCandidate,
-): "append" | "duplicate" | "conflict" {
-  for (const item of existing) {
-    if (!sameSpan(item, candidate) || entityLabel(item.subject) !== entityLabel(candidate.subject)) continue;
-    if (!sameEventKind(item, candidate)) continue;
-    if (candidateConflict(item, candidate)) return "conflict";
-    return "duplicate";
+function actionClause(evidence: string, predicate: RegExpExecArray): { start: number; end: number } | null {
+  const predicateEnd = predicate.index + predicate[0].length;
+  let start = 0;
+  let end = evidence.length;
+  for (const boundary of evidence.matchAll(actionClauseBoundaries)) {
+    const at = boundary.index;
+    const next = at + boundary[0].length;
+    // "between <time> and <time>, <subject>" has no action boundary at "and".
+    if (boundary[0].trim() === "and" && leadingRangeEnd.test(evidence.slice(next))
+      && leadingRangeStart.test(evidence.slice(start, at))) continue;
+    if (at >= predicateEnd) {
+      end = at;
+      break;
+    }
+    if (at > predicate.index) return null;
+    // Do not separate a leading date or location from its subject at a bare comma.
+    if (next <= predicate.index && (!/^[,，]\s*$/u.test(boundary[0])
+      || /(?:^|[,，])\s*(?:[A-Z][a-z]+|[Ii]|[Ww]e|[Tt]hey|[Hh]e|[Ss]he)\s+[a-z]+(?:ed|ing)\b/u.test(evidence.slice(start, at)))) start = next;
   }
-  return "append";
+  return { start, end };
 }
 
-function fuseCandidates(
-  base: SemanticEventCandidate[],
-  checked: Array<{ candidate?: SemanticEventCandidate; diagnostic: SemanticEventExtractionDiagnostic }>,
-  duplicateCode: string,
-  conflictCode: string,
-  suppressCoveredSpan = false,
-): { candidates: SemanticEventCandidate[]; diagnostics: SemanticEventExtractionDiagnostic[] } {
-  const candidates = [...base];
-  const diagnostics: SemanticEventExtractionDiagnostic[] = [];
-  for (const item of checked) {
-    if (!item.candidate) {
-      diagnostics.push(item.diagnostic);
-      continue;
-    }
-    const coveredIndex = suppressCoveredSpan
-      ? candidates.findIndex((candidate) => sameSpan(candidate, item.candidate!))
-      : -1;
-    if (coveredIndex >= 0) {
-      const covered = candidates[coveredIndex]!;
-      const coveredResolution = covered.aliases[GROUNDING_ALIAS_KEYS.subjectResolution]?.[0] ?? "explicit";
-      const incomingResolution = item.candidate.aliases[GROUNDING_ALIAS_KEYS.subjectResolution]?.[0] ?? "explicit";
-      if (coveredResolution === "unknown" && incomingResolution !== "unknown") {
-        candidates[coveredIndex] = {
-          ...covered,
-          predicate: item.candidate.predicate,
-          subject: item.candidate.subject,
-          objects: item.candidate.objects,
-          participants: item.candidate.participants,
-          aliases: { ...covered.aliases, ...item.candidate.aliases },
-          identityAnchor: item.candidate.identityAnchor,
-        };
-        diagnostics.push({ ...item.diagnostic, codes: ["enriched_local_candidate"] });
-        continue;
-      }
-    }
-    const relation = coveredIndex >= 0 ? "duplicate" : fusionRelation(candidates, item.candidate);
-    if (relation === "append") {
-      candidates.push(item.candidate);
-      diagnostics.push(item.diagnostic);
-      continue;
-    }
-    diagnostics.push({
-      ...item.diagnostic,
-      accepted: false,
-      codes: [relation === "conflict" ? conflictCode : duplicateCode],
-    });
+function unanchoredLegacyTime(evidence: string, memory: Memory): EventTime {
+  const { time, singleMentionAt } = extractGroundedTime(evidence, memory);
+  if (singleMentionAt === undefined || !time.start || !time.original_text) return emptyTime();
+
+  // Without an action site, allow only a single clause; a leading date's comma is not a boundary.
+  const afterTime = singleMentionAt + time.original_text.length;
+  const clause = /^(?:(?:on|in)\s+)?$/i.test(evidence.slice(0, singleMentionAt).trimStart())
+    ? evidence.slice(0, afterTime) + evidence.slice(afterTime).replace(/^\s*[,，]/u, " ")
+    : evidence;
+  if (/[，,]|\b(?:but|yet|then)\b|随后|接着|然后|但是|不过/iu.test(clause)
+    || unboundCoordinatedTime.test(clause) || !clause.matchAll(actionClauseBoundaries).next().done) {
+    return emptyTime();
   }
-  return { candidates, diagnostics };
+  return time;
 }
 
-function locateLegacySpan(content: string, raw: RawSemanticCandidate): { start: number; end: number } | null {
-  if (!Number.isInteger(raw.start) || !Number.isInteger(raw.end)) return null;
-  if (raw.start! < 0 || raw.end! <= raw.start! || raw.end! > content.length) return null;
-  return content.slice(raw.start, raw.end) === raw.evidence ? { start: raw.start!, end: raw.end! } : null;
-}
+function groundedObject(
+  evidence: string, object: string, predicate: RegExpExecArray, clause: { start: number; end: number },
+): RegExpExecArray | null {
+  const predicateEnd = predicate.index + predicate[0].length;
+  const after = sourceQuote(evidence, object, false, predicateEnd);
+  if (after) {
+    const nextAction = sourceQuote(evidence, predicate[0], true, predicateEnd);
+    return after.index + after[0].length > clause.end || (nextAction && nextAction.index < after.index) ? null : after;
+  }
 
-function exactSpan(content: string, raw: RawSemanticCandidate, channel: "local" | "llm"): {
-  span: { start: number; end: number } | null;
-  code: string | null;
-} {
-  const located = exactQuoteLocation(content, raw.evidence);
-  if (located.span || channel === "llm") return located;
-  const legacy = locateLegacySpan(content, raw);
-  return legacy ? { span: legacy, code: null } : located;
+  // A verb phrase can include its argument ("traveled to Kyoto"). Require one exact,
+  // proper interior match and do not infer an argument from an ambiguous predicate site.
+  if (sourceQuote(evidence, predicate[0], true, predicate.index + 1)) return null;
+  const inside = sourceQuote(evidence, object, false, predicate.index);
+  if (!inside || inside[0] !== object.trim()) return null;
+  const objectEnd = inside.index + inside[0].length;
+  if (objectEnd > predicateEnd || inside[0].length === predicate[0].length) return null;
+  const markedArgument = /^[をにへで]/u.test(evidence.slice(objectEnd, predicateEnd))
+    && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(inside[0]);
+  if (!markedArgument && (inside.index === predicate.index || /^\p{Script=Han}$/u.test(inside[0]))) return null;
+  if (sourceQuote(evidence, object, false, 0)?.index !== inside.index
+    || sourceQuote(evidence, object, false, inside.index + 1)) return null;
+  return inside;
 }
 
 function validateRaw(
@@ -404,45 +377,86 @@ function validateRaw(
   context: SemanticEventExtractionContext,
   channel: "local" | "llm",
   index: number,
-): { candidate?: SemanticEventCandidate; diagnostic: SemanticEventExtractionDiagnostic } {
+  historical = false,
+): ExtractionEntry {
   const reject = (code: string): { diagnostic: SemanticEventExtractionDiagnostic } => ({
     diagnostic: { channel, candidate_index: index, accepted: false, codes: [code], fragment: null },
   });
   const shapeError = rawShapeError(raw);
   if (shapeError) return reject(shapeError);
-  const located = exactSpan(memory.content, raw, channel);
+  const trimmed = raw.evidence.trim();
+  const localSpan = channel === "local" && raw.start !== undefined && raw.end !== undefined
+    ? { start: raw.start, end: raw.end } : undefined;
+  let evidence = historical ? trimmed : raw.evidence;
+  let located = locateQuote(memory.content, evidence, localSpan);
+  if (located.code === "evidence_not_exact" && evidence !== trimmed) {
+    evidence = trimmed;
+    located = locateQuote(memory.content, evidence, localSpan);
+  }
   if (!located.span) return reject(located.code ?? "evidence_not_exact");
-  const span = located.span;
-  if (nonAssertive(raw.evidence)) return reject("non_assertive_evidence");
-  const predicateSurface = raw.predicate.normalize("NFKC").trim();
+  if (historical) {
+    // Preserve the pre-overlap evidence/ID rules only when revalidating unversioned observations.
+    const core = quoteCore(trimmed);
+    const fields = [raw.predicate, raw.subject, ...(raw.objects ?? []), raw.time_text ?? ""];
+    if (core && !fields.some((field) => quoteCore(field.trim()) !== field.trim())
+      && (core === trimmed || locateQuote(memory.content, core).span?.start === located.span.start)) evidence = core;
+  }
+  const span = { start: located.span.start, end: located.span.start + evidence.length };
+  const clausePrefix = memory.content.slice(Math.max(0, span.start - 256), span.start).split(/[\n。！？!?;；.]/u).at(-1)!;
+  if (nonAssertive(historical ? trimmed : clausePrefix + evidence, historical)
+    || questionSuffix(memory.content, located.span.end)) return reject("non_assertive_evidence");
+  const predicateMatch = sourceQuote(evidence, raw.predicate, true);
+  if (!predicateMatch) return reject("predicate_not_grounded");
+  const predicateSurface = predicateMatch[0];
   const predicate = canonicalPredicateKey(predicateSurface);
   if (!predicate) return reject("predicate_invalid");
-  if (!raw.evidence.normalize("NFKC").toLowerCase().includes(predicateSurface.toLowerCase())) {
-    return reject("predicate_not_grounded");
-  }
+  const clause = historical ? { start: 0, end: evidence.length } : actionClause(evidence, predicateMatch);
+  if (!clause) return reject("predicate_not_grounded");
+  const actionEvidence = evidence.slice(clause.start, clause.end);
+  const requestedSubject = raw.subject.trim();
+  const subjectMatch = sourceQuote(actionEvidence, requestedSubject);
+  const subject = subjectMatch?.[0] ?? "";
   const subjectResolution: GroundedSubjectResolution = channel === "llm"
-    ? (raw.subject ? "explicit" : "unknown")
-    : raw.subject_resolution ?? (raw.subject ? "explicit" : "unknown");
-  if (subjectResolution === "explicit" && (!raw.subject || !subjectRelationGrounded(raw.evidence, raw.subject, predicateSurface))) {
+    ? (requestedSubject ? "explicit" : "unknown")
+    : raw.subject_resolution ?? (requestedSubject ? "explicit" : "unknown");
+  if (subjectResolution === "explicit" && (!subjectMatch
+    || !subjectRelationGrounded(actionEvidence, subjectMatch, predicateMatch.index - clause.start, predicateSurface.length))) {
     return reject("subject_not_grounded");
   }
-  if (subjectResolution === "implicit" && (channel !== "local" || raw.subject || raw.subject_key !== "user:self")) {
+  if (subjectResolution === "implicit" && (channel !== "local" || requestedSubject || raw.subject_key !== "user:self")) {
     return reject("subject_not_grounded");
   }
-  if (subjectResolution === "unknown" && (raw.subject || raw.subject_key)) return reject("subject_not_grounded");
-  const objects = [...new Set(raw.objects ?? [])];
-  const predicateAt = raw.evidence.toLocaleLowerCase().indexOf(predicateSurface.toLocaleLowerCase());
-  if (objects.some((object) => !object || !raw.evidence.includes(object) || raw.evidence.indexOf(object) < predicateAt)) {
-    return reject("object_not_grounded");
-  }
-  const quantity = quantityFromEvidence(raw.evidence, raw.quantity);
-  if (quantity === null) return reject("quantity_not_grounded");
-  const state = stateFromEvidence(raw.evidence, predicateSurface, raw.state, raw.negated);
+  if (subjectResolution === "unknown" && (requestedSubject || raw.subject_key)) return reject("subject_not_grounded");
+  const objectMatches = (raw.objects ?? []).map((object) => {
+    if (channel === "llm" && !historical) return groundedObject(evidence, object, predicateMatch, clause);
+    const match = sourceQuote(evidence, object, false, predicateMatch.index + predicateSurface.length);
+    if (!match || historical || match.index + match[0].length <= clause.end) return match;
+    const portion = evidence.slice(match.index, clause.end).trimEnd();
+    return portion ? sourceQuote(evidence.slice(0, clause.end), portion, false, match.index) : null;
+  });
+  if (objectMatches.some((match) => !match)) return reject("object_not_grounded");
+  const sortedObjects = objectMatches.sort((a, b) => a!.index - b!.index || compareText(a![0], b![0]));
+  const objects = [...new Set(sortedObjects.map((match) => match![0]))];
+  const groundedQuantity = quantityFromEvidence(evidence, raw.quantity);
+  if (groundedQuantity === null) return reject("quantity_not_grounded");
+  // Read the immediate source prefix so a clipped model quote cannot erase negation.
+  const predicateAt = span.start + predicateMatch.index;
+  const prefix = memory.content.slice(Math.max(0, predicateAt - 32), predicateAt).split(/[\n。！？!?;；.,，]/u).at(-1)!;
+  const earlierSurface = prefix.toLowerCase().lastIndexOf(predicateSurface.toLowerCase());
+  const stateEvidence = prefix.slice(earlierSurface < 0 ? 0 : earlierSurface + predicateSurface.length) + predicateSurface;
+  const quotePrefix = evidence.slice(Math.max(0, predicateMatch.index - 32), predicateMatch.index);
+  const stateInQuote = groundedOccurrenceState(quotePrefix + predicateSurface, predicateSurface);
+  if (groundedOccurrenceState(stateEvidence, predicateSurface) !== stateInQuote) return reject("state_not_in_quote");
+  const state = stateFromEvidence(stateEvidence, predicateSurface, raw.state, raw.negated);
   if (state === "unknown") return reject("state_conflict");
-  const time = extractGroundedTime(raw.evidence, memory, raw.time_text);
-  if (raw.time_text && time.original_text !== raw.time_text) return reject("time_not_grounded");
+  const quantity = groundedQuantity;
+  const timeText = raw.time_text?.trim();
+  const requestedTime = timeText && (actionEvidence.includes(timeText) ? timeText : sourceQuote(actionEvidence, timeText)?.[0]);
+  if (raw.time_text && !requestedTime) return reject("time_not_grounded");
+  const { time, recognizedRequest, ambiguous } = extractGroundedTime(actionEvidence, memory, requestedTime);
+  if (!recognizedRequest) return reject("time_not_grounded");
   const actor = subjectResolution === "explicit"
-    ? participant(raw.subject, "actor", context, memory)
+    ? participant(subject, "actor", context, memory)
     : subjectResolution === "implicit"
       ? { entity_id: `user:${context.userId}`, role: "actor", resolution: "resolved" as const }
       : null;
@@ -451,27 +465,27 @@ function validateRaw(
     ...objects.map((object) => participant(object, "object", context, memory)),
   ];
   const subjectKey = actor && actor.resolution !== "ambiguous" ? actor.entity_id : null;
-  const identityLabels = [raw.subject, ...objects].filter(Boolean);
+  const identityLabels = [subject, ...objects].filter(Boolean);
   const identityAnchor = actor && actor.resolution !== "ambiguous" && identityLabels.length > 0 && time.start
     ? hash({ predicate, subjectKey, entities: identityLabels.map(entityLabel).sort(), start: time.start, state })
     : null;
   const candidate: SemanticEventCandidate = {
     fragment: span,
-    evidence: raw.evidence,
+    evidence,
     predicate,
     eventType: eventTypeForPredicate(predicate),
     occurrenceState: state,
     direction: state === "negated" ? "contradicts" : state === "cancelled" ? "updates" : "supports",
     time,
     participants,
-    subject: raw.subject,
+    subject,
     objects,
     quantity,
     occurrenceOrdinal: null,
     actionKey: hash({ predicate, state, time, participants }),
     identityAnchor,
     aliases: {
-      ...aliases([raw.subject, ...objects]),
+      ...aliases([subject, ...objects]),
       ...makeGroundingAliases({
         predicateSurface,
         predicateKey: predicate,
@@ -483,11 +497,25 @@ function validateRaw(
   };
   return {
     candidate,
-    diagnostic: { channel, candidate_index: index, accepted: true, codes: ["accepted"], fragment: span },
+    ...(historical ? {} : {
+      revalidate: ({ start, end }: SemanticEventCandidate["fragment"]) => validateRaw({
+        ...raw, evidence: memory.content.slice(start, end), start, end,
+      }, memory, context, channel, index),
+    }),
+    diagnostic: {
+      channel, candidate_index: index, accepted: true,
+      codes: [(!historical && ambiguous) || (requestedTime && !time.start) ? "time_unresolved" : "accepted"], fragment: span,
+    },
   };
 }
 
-function fromLegacy(candidate: ExtractedEventCandidate, memory: Memory, context: SemanticEventExtractionContext): SemanticEventCandidate {
+function fromLegacy(
+  candidate: ExtractedEventCandidate,
+  memory: Memory,
+  context: SemanticEventExtractionContext,
+  quantity: number,
+  historical: boolean,
+): ExtractionEntry {
   const evidence = memory.content.slice(candidate.fragment.start, candidate.fragment.end);
   const subject = /\b(I|me|my|we|our)\b/i.exec(evidence)?.[0] ?? /我(?:们)?/.exec(evidence)?.[0] ?? "";
   const surfaces: Record<string, RegExp> = {
@@ -503,14 +531,20 @@ function fromLegacy(candidate: ExtractedEventCandidate, memory: Memory, context:
   const predicate = canonicalPredicateKey(predicateSurface) ?? candidate.eventType;
   const actor = candidate.participants.find((item) => item.role === "actor");
   const subjectResolution: GroundedSubjectResolution = subject && actor ? "explicit" : "unknown";
-  return {
+  const nominalFallback = /^(?:hospital|clinic|doctor|meeting|conference|workshop|医院|会议|研讨会|航班)$/iu.test(predicateSurface);
+  const site = historical ? null : sourceQuote(evidence, predicateSurface, true);
+  const clause = site ? actionClause(evidence, site) : null;
+  const semantic: SemanticEventCandidate = {
     ...candidate,
-    time: extractGroundedTime(evidence, memory),
+    time: historical || clause
+      ? extractGroundedTime(clause ? evidence.slice(clause.start, clause.end) : evidence, memory).time
+      : site ? emptyTime() : unanchoredLegacyTime(evidence, memory),
     evidence,
     predicate,
     subject,
     objects: [],
-    quantity: 1,
+    quantity,
+    occurrenceOrdinal: null,
     aliases: {
       ...(subject ? aliases([subject]) : {}),
       ...makeGroundingAliases({
@@ -525,6 +559,7 @@ function fromLegacy(candidate: ExtractedEventCandidate, memory: Memory, context:
       ? candidate.participants
       : subject ? [participant(subject, "actor", context, memory)] : [],
   };
+  return { legacy: true, ...(nominalFallback ? { nominalFallback: true as const } : {}), candidate: semantic };
 }
 
 function localOpenCandidates(memory: Memory): RawSemanticCandidate[] {
@@ -599,15 +634,17 @@ function localOpenCandidates(memory: Memory): RawSemanticCandidate[] {
   return result;
 }
 
-function parseModelResponse(value: string): RawSemanticCandidate[] {
+function parseModelResponse(value: string): unknown[] {
   const cleaned = value.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
   const parsed = JSON.parse(cleaned) as { events?: unknown };
   if (!Array.isArray(parsed.events) || parsed.events.length > 100) throw new Error("invalid semantic event response");
-  return parsed.events.filter((item): item is RawSemanticCandidate => {
-    if (!item || typeof item !== "object") return false;
-    const value = item as Record<string, unknown>;
-    return typeof value.evidence === "string" && typeof value.predicate === "string" && typeof value.subject === "string";
-  });
+  return parsed.events;
+}
+
+function isRawCandidate(item: unknown): item is RawSemanticCandidate {
+  if (!item || typeof item !== "object") return false;
+  const value = item as Record<string, unknown>;
+  return typeof value.evidence === "string" && typeof value.predicate === "string" && typeof value.subject === "string";
 }
 
 function assertAuthorizedContext(memory: Memory, context: SemanticEventExtractionContext): void {
@@ -636,31 +673,26 @@ async function boundedChat(provider: LLMProvider, system: string, user: string, 
   }
 }
 
-function dedupe(candidates: SemanticEventCandidate[]): SemanticEventCandidate[] {
-  const seen = new Set<string>();
-  return candidates.filter((candidate) => {
-    const key = canonicalJson({
-      fragment: candidate.fragment,
-      eventType: candidate.eventType,
-      state: candidate.occurrenceState,
-      predicate: candidate.predicate,
-      occurrenceOrdinal: candidate.occurrenceOrdinal,
-    });
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+const observationFragments = new WeakMap<SemanticEventCandidate, SemanticEventCandidate["fragment"]>();
+
+/** Expanded display evidence must not change the identity of an existing local assertion. */
+export function semanticObservationFragment(candidate: SemanticEventCandidate): SemanticEventCandidate["fragment"] {
+  return observationFragments.get(candidate) ?? candidate.fragment;
 }
 
-function expandQuantities(candidates: SemanticEventCandidate[]): SemanticEventCandidate[] {
-  return candidates.flatMap((candidate) => {
-    if (candidate.occurrenceOrdinal !== null || candidate.quantity <= 1) return [candidate];
-    return Array.from({ length: candidate.quantity }, (_, index) => ({
-      ...candidate,
-      occurrenceOrdinal: index + 1,
-      actionKey: hash({ actionKey: candidate.actionKey, occurrenceOrdinal: index + 1 }),
-    }));
+function materialize(entries: ExtractionEntry[], historical: boolean): SemanticEventExtractionResult {
+  const { selected, diagnostics } = stabilizeCandidates(entries, historical);
+  const candidates = selected.flatMap(({ candidate, legacy, observationFragment }) => {
+    const expanded = candidate.quantity <= 1 || candidate.occurrenceState === "negated" ? [candidate]
+      : Array.from({ length: candidate.quantity }, (_, index) => ({
+        ...candidate,
+        occurrenceOrdinal: index + 1,
+        actionKey: legacy ? candidate.actionKey : hash({ actionKey: candidate.actionKey, occurrenceOrdinal: index + 1 }),
+      }));
+    if (observationFragment) for (const item of expanded) observationFragments.set(item, observationFragment);
+    return expanded;
   });
+  return { candidates, diagnostics };
 }
 
 export async function extractSemanticEventCandidates(
@@ -668,38 +700,49 @@ export async function extractSemanticEventCandidates(
   context: SemanticEventExtractionContext,
   options: SemanticEventExtractionOptions = {},
 ): Promise<SemanticEventExtractionResult> {
+  return extractCandidates(memory, context, options, false);
+}
+
+/** Observer-only compatibility path for rows written before extraction diagnostics were versioned. */
+export async function replayPreOverlapEventCandidates(
+  memory: Memory,
+  context: SemanticEventExtractionContext,
+  options: SemanticEventExtractionOptions,
+): Promise<SemanticEventExtractionResult> {
+  return extractCandidates(memory, context, options, true);
+}
+
+async function extractCandidates(
+  memory: Memory,
+  context: SemanticEventExtractionContext,
+  options: SemanticEventExtractionOptions,
+  historical: boolean,
+): Promise<SemanticEventExtractionResult> {
   assertAuthorizedContext(memory, context);
   if (memory.layer !== "archival") return { candidates: [], diagnostics: [] };
-  const legacy = extractEventCandidates(memory, context.userId).map((candidate) => fromLegacy(candidate, memory, context));
-  const localChecked = localOpenCandidates(memory)
-    .map((candidate, index) => validateRaw(candidate, memory, context, "local", index));
-  const localFusion = fuseCandidates(
-    legacy,
-    localChecked,
-    "duplicate_local_candidate",
-    "conflicts_with_local_candidate",
-    true,
-  );
-  const localCandidates = dedupe(localFusion.candidates);
+  const legacy = new Map<number, ExtractionEntry>();
+  for (const extracted of extractEventCandidates(memory, context.userId)) {
+    const { start, end } = extracted.fragment;
+    if (legacy.has(start)) continue;
+    const evidence = memory.content.slice(start, end);
+    if (nonAssertive(evidence, historical) || questionSuffix(memory.content, end)) continue;
+    const quantity = quantityFromEvidence(evidence);
+    if (quantity === null) continue;
+    legacy.set(start, fromLegacy(extracted, memory, context, quantity, historical));
+  }
+  const localEntries: ExtractionEntry[] = [
+    ...legacy.values(),
+    ...localOpenCandidates(memory).map((candidate, index) => validateRaw(candidate, memory, context, "local", index, historical)),
+  ];
   const sensitiveBlocked = memory.sensitive === true && options.provider !== undefined && options.allowSensitive !== true;
   const provider = sensitiveBlocked ? undefined : options.provider;
-  const baseDiagnostics: SemanticEventExtractionDiagnostic[] = [
-    ...localFusion.diagnostics,
-    ...(sensitiveBlocked ? [{
-      channel: "llm" as const,
-      candidate_index: -1,
-      accepted: false,
-      codes: ["sensitive_external_blocked"],
-      fragment: null,
-    }] : []),
-  ];
+  if (sensitiveBlocked) localEntries.push({
+    diagnostic: { channel: "llm", candidate_index: -1, accepted: false, codes: ["sensitive_external_blocked"], fragment: null },
+  });
   if (!provider) {
-    return {
-      candidates: expandQuantities(localCandidates),
-      diagnostics: baseDiagnostics,
-    };
+    return materialize(localEntries, historical);
   }
-  let llmRaw: RawSemanticCandidate[];
+  let llmRaw: unknown[];
   try {
     llmRaw = parseModelResponse(await boundedChat(
       provider,
@@ -707,28 +750,19 @@ export async function extractSemanticEventCandidates(
       JSON.stringify({ text: memory.content }),
       options.timeoutMs,
     ));
-  } catch (error) {
-    return {
-      candidates: expandQuantities(localCandidates),
-      diagnostics: [...baseDiagnostics, {
+  } catch {
+    return materialize([...localEntries, {
+      diagnostic: {
         channel: "llm",
         candidate_index: -1,
         accepted: false,
         codes: ["channel_failure"],
         fragment: null,
-        detail: error instanceof Error ? error.message.slice(0, 160) : "unknown failure",
-      }],
-    };
+      },
+    }], historical);
   }
-  const llmChecked = llmRaw.map((candidate, index) => validateRaw(candidate, memory, context, "llm", index));
-  const llmFusion = fuseCandidates(
-    localCandidates,
-    llmChecked,
-    "duplicate_local_candidate",
-    "conflicts_with_local_candidate",
-  );
-  return {
-    candidates: expandQuantities(dedupe(llmFusion.candidates)),
-    diagnostics: [...baseDiagnostics, ...llmFusion.diagnostics],
-  };
+  const llmChecked: ExtractionEntry[] = llmRaw.map((candidate, index) => isRawCandidate(candidate)
+    ? validateRaw(candidate, memory, context, "llm", index, historical)
+    : { diagnostic: { channel: "llm", candidate_index: index, accepted: false, codes: ["candidate_invalid"], fragment: null } });
+  return materialize([...localEntries, ...llmChecked], historical);
 }
